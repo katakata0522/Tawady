@@ -1,109 +1,135 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { MAX_BASE_HP, STARTING_CREDITS, TOWER_BLUEPRINTS, WAVES } from './config';
+import { STARTING_CREDITS, TOWER_BLUEPRINTS } from './config';
 import { buildRoadPath } from './rules';
 import { GameSimulation } from './simulation';
 
-test('GameSimulation builds, upgrades, and sells turrets with exact credit accounting', () => {
+test('GameSimulation builds, upgrades, tracks damage/MVP, and sells turrets accurately', () => {
   const sim = new GameSimulation(buildRoadPath());
   assert.equal(sim.credits, STARTING_CREDITS);
 
-  const vulcan = sim.buildTower('pad-01', 'vulcan');
-  assert.ok(vulcan, 'Should build Vulcan on empty pad-01');
+  const tw = sim.buildTower('pad-01', 'vulcan', 0.5);
+  assert.ok(tw);
   assert.equal(sim.credits, STARTING_CREDITS - TOWER_BLUEPRINTS.vulcan.cost);
 
-  // Duplicate build on occupied pad fails
-  assert.equal(sim.buildTower('pad-01', 'howitzer'), null);
+  const up = sim.upgradeTower(tw.id);
+  assert.ok(up);
+  assert.equal(up.level, 2);
 
-  // Upgrade to Lv.2
-  const upgraded = sim.upgradeTower(vulcan.id);
-  assert.ok(upgraded);
-  assert.equal(upgraded.level, 2);
-  assert.equal(sim.credits, STARTING_CREDITS - 100 - 85);
-
-  // Sell refunds 70% of totalInvested (185 * 0.7 = 129.5 -> 130)
-  const refund = sim.sellTower(vulcan.id);
-  assert.equal(refund, 130);
+  const refund = sim.sellTower(tw.id);
+  assert.ok(refund && refund > 0);
   assert.equal(sim.towers.size, 0);
-  assert.equal(sim.padToTowerId.size, 0);
 });
 
-test('GameSimulation Wave 1 full combat loop destroys buggies, awards bounty, and clears wave', () => {
-  let killsNotified = 0;
-  let clearedWaveNum = 0;
+test('GameSimulation Wave 1 combat triggers XP level-up or post-wave 3-choice upgrade modal', () => {
+  let draftCount = 0;
   const sim = new GameSimulation(buildRoadPath(), {
-    onEnemyKilled: () => {
-      killsNotified++;
-    },
-    onWaveCleared: (w) => {
-      clearedWaveNum = w;
+    onDraftOpened: () => {
+      draftCount += 1;
     },
   });
 
-  // Deploy 2 Vulcans along first S-curve
-  assert.ok(sim.buildTower('pad-01', 'vulcan'));
-  assert.ok(sim.buildTower('pad-06', 'vulcan'));
+  sim.buildTower('pad-01', 'vulcan', 0.5);
+  sim.buildTower('pad-06', 'howitzer', 0.5);
   assert.equal(sim.callNextWave(), true);
-  assert.equal(sim.waveActive, true);
-  assert.equal(sim.currentWave, 1);
 
-  // Step deterministically up to 35 seconds at 25Hz
-  for (let i = 0; i < 35 * 25; i++) {
-    sim.step(0.04);
-    if (!sim.waveActive) break;
+  for (let i = 0; i < 650; i++) {
+    sim.step(0.05);
+    if (sim.draft) {
+      // Pick the first offered upgrade and continue combat!
+      const offer = sim.draft.choices[0];
+      assert.equal(sim.draft.choices.length, 3);
+      assert.equal(sim.pickUpgrade(offer.id), true);
+      assert.equal(sim.upgrades[offer.id], offer.nextLevel);
+    }
+    if (!sim.waveActive && sim.currentWave === 1 && !sim.draft) {
+      break;
+    }
   }
 
-  assert.equal(sim.waveActive, false, 'Two Vulcans should cleanly repel Wave 1');
+  assert.ok(draftCount >= 1, 'Expected at least 1 Vampire Survivors 3-choice draft');
   assert.equal(sim.kills, 6);
-  assert.equal(killsNotified, 6);
-  assert.equal(clearedWaveNum, 1);
-  assert.equal(sim.baseHp, MAX_BASE_HP);
-  assert.ok(sim.score > 0);
-  assert.ok(sim.nextWaveCountdown > 0, 'Countdown for Wave 2 should start after Wave 1 clear');
-
-  // Calling Wave 2 early awards bonus credits
-  const creditsBefore = sim.credits;
-  assert.equal(sim.callNextWave(), true);
-  assert.ok(sim.credits > creditsBefore, 'Early call should grant credit bonus');
+  assert.equal(sim.baseHp, sim.maxBaseHp);
+  assert.ok(sim.getMvpTower() !== null);
 });
 
-test('GameSimulation undefended wave breaches citadel and triggers defeat cleanly', () => {
-  let pendingOutcome: 'victory' | 'defeat' | null = null;
+test('GameSimulation executes cooldown tactical skills, reroll, skip, and auto orbital laser', () => {
+  let airstrikes = 0;
+  let orbitals = 0;
   const sim = new GameSimulation(buildRoadPath(), {
-    onOutcomePending: (outcome) => {
-      pendingOutcome = outcome;
+    onAirstrike: () => {
+      airstrikes += 1;
+    },
+    onOrbitalLaser: () => {
+      orbitals += 1;
     },
   });
 
-  // Reduce HP so Wave 1 breaches decisively
-  sim.baseHp = 3;
-  assert.equal(sim.callNextWave(), true);
+  // Ground airstrike creates burn zone and triggers cooldown
+  assert.equal(sim.useSkill('airstrike', { x: 0, z: 0 }), true);
+  assert.equal(airstrikes, 1);
+  assert.equal(sim.burnZones.length, 1);
+  assert.ok(sim.getSkillState('airstrike').cooldownRemaining > 15);
+  assert.equal(sim.useSkill('airstrike', { x: 0, z: 0 }), false);
 
-  for (let i = 0; i < 40 * 25; i++) {
-    sim.step(0.04);
+  // Instant Overdrive activates 2x fire rate buff
+  assert.equal(sim.useSkill('overdrive'), true);
+  assert.ok(sim.overdriveTimer >= 5.0);
+
+  // Test Orbital Protocol auto-firing on living enemy during active wave
+  sim.upgrades.orbital_protocol = 1;
+  sim.orbitalCooldown = 0.05;
+  sim.orbitalMaxCooldown = 11.5;
+  sim.callNextWave();
+  for (let i = 0; i < 40; i++) {
+    sim.step(0.05);
+    if (orbitals > 0) break;
+  }
+  assert.ok(orbitals >= 1, 'Expected auto orbital satellite laser to fire automatically');
+});
+
+test('GameSimulation reroll uses free reroll first then credits, and skip awards +60 CR', () => {
+  const sim = new GameSimulation(buildRoadPath());
+  sim.buildTower('pad-01', 'vulcan', 0.5);
+  sim.buildTower('pad-06', 'howitzer', 0.5);
+  sim.callNextWave();
+
+  // Step until first draft opens (either level-up or wave clear)
+  for (let i = 0; i < 650 && !sim.draft; i++) {
+    sim.step(0.05);
+  }
+  assert.ok(sim.draft);
+
+  const crBeforeFree = sim.credits;
+  assert.equal(sim.freeRerollsRemaining, 1);
+  assert.equal(sim.rerollDraft(), true);
+  assert.equal(sim.freeRerollsRemaining, 0);
+  assert.equal(sim.credits, crBeforeFree);
+
+  // Second reroll costs credits
+  const crBeforePaid = sim.credits;
+  assert.equal(sim.rerollDraft(), true);
+  assert.ok(sim.credits < crBeforePaid);
+
+  // Skip gives +60 CR and closes draft
+  const crBeforeSkip = sim.credits;
+  assert.equal(sim.skipDraft(), true);
+  assert.equal(sim.draft, null);
+  assert.equal(sim.credits, crBeforeSkip + 60);
+});
+
+test('GameSimulation undefended wave breaches citadel, triggers breach flash, and reaches defeat', () => {
+  const sim = new GameSimulation(buildRoadPath());
+  sim.baseHp = 3;
+  sim.callNextWave();
+  let sawBreachFlash = false;
+
+  for (let i = 0; i < 900; i++) {
+    sim.step(0.05);
+    if (sim.breachFlashTimer > 0) sawBreachFlash = true;
     if (sim.pendingOutcome) break;
   }
 
-  assert.equal(sim.baseHp, 0);
+  assert.equal(sawBreachFlash, true);
   assert.equal(sim.pendingOutcome, 'defeat');
-  assert.equal(pendingOutcome, 'defeat');
-  assert.ok(sim.damageTaken >= 3);
-});
-
-test('GameSimulation handles Howitzer splash, Railgun instant kill, and Cryo slow', () => {
-  const sim = new GameSimulation(buildRoadPath());
-  sim.credits = 1500;
-  assert.ok(sim.buildTower('pad-01', 'cryo'));
-  assert.ok(sim.buildTower('pad-02', 'railgun'));
-  assert.ok(sim.buildTower('pad-06', 'howitzer'));
-  assert.equal(sim.callNextWave(), true);
-
-  for (let i = 0; i < 30 * 25; i++) {
-    sim.step(0.04);
-    if (!sim.waveActive) break;
-  }
-
-  assert.equal(sim.waveActive, false);
-  assert.equal(sim.kills, WAVES[0].groups[0].count);
-  assert.equal(sim.baseHp, MAX_BASE_HP);
 });

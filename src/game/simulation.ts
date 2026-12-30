@@ -17,13 +17,40 @@ import {
   checkVictoryOrDefeat,
   createEnemyUnit,
   getEffectiveEnemySpeed,
+  getEffectiveTowerStats,
   getSellValue,
-  getTowerStats,
   getUpgradeCost,
   sampleRoadPathInto,
   selectTowerTarget,
 } from './rules';
-import { EnemyType, EnemyUnit, PlacedTower, TargetPriority, TowerType } from './types';
+import {
+  BurnZone,
+  DraftState,
+  EnemyType,
+  EnemyUnit,
+  MvpTowerSummary,
+  PlacedTower,
+  PopupKind,
+  TacticalSkillId,
+  TacticalSkillState,
+  TargetPriority,
+  TowerType,
+  UpgradeId,
+  UpgradeLevels,
+} from './types';
+import {
+  TACTICAL_SKILLS,
+  TACTICAL_SKILL_ORDER,
+  UPGRADE_CATALOG,
+  generateUpgradeChoices,
+  getEffectiveSkillCooldown,
+  getOrbitalProtocolDamage,
+  getOrbitalProtocolInterval,
+  getRerollCost,
+  getUpgradeLevel,
+  getXpForEnemy,
+  getXpRequiredForLevel,
+} from './upgrades';
 
 export interface PendingSpawn {
   timeRemaining: number;
@@ -50,6 +77,7 @@ export interface SimProjectile {
   damage: number;
   armorPierce: number;
   splashRadius: number;
+  isCrit: boolean;
   targetId: string | null;
   towerId: string;
 }
@@ -58,6 +86,11 @@ export interface MuzzlePos {
   x: number;
   y: number;
   z: number;
+}
+
+export interface SkillTargetPayload {
+  x?: number;
+  z?: number;
 }
 
 export interface SimulationEvents {
@@ -80,8 +113,16 @@ export interface SimulationEvents {
   ) => void;
   onShellImpact?: (x: number, y: number, z: number, splashRadius: number) => void;
   onBulletImpact?: (x: number, y: number, z: number) => void;
+  onAirstrike?: (x: number, z: number, radius: number) => void;
+  onEmpPulse?: (x: number, z: number, radius: number) => void;
+  onOrbitalLaser?: (x: number, z: number, radius: number) => void;
+  onOverdrive?: () => void;
+  onDamagePopup?: (x: number, y: number, z: number, amount: number, kind: PopupKind) => void;
+  onCreditPopup?: (x: number, y: number, z: number, amount: number) => void;
   onWaveStarted?: (waveNumber: number, title: string, earlyBonus: number) => void;
   onWaveCleared?: (waveNumber: number, clearBonus: number) => void;
+  onDraftOpened?: (draft: DraftState) => void;
+  onDraftClosed?: () => void;
   onAnnouncement?: (text: string, duration: number) => void;
   onOutcomePending?: (outcome: 'victory' | 'defeat') => void;
   onStateChanged?: () => void;
@@ -89,6 +130,7 @@ export interface SimulationEvents {
 
 const BULLET_POOL_SIZE = 48;
 const SHELL_POOL_SIZE = 24;
+const SKIP_DRAFT_BONUS = 60;
 
 function dampScalar(current: number, target: number, lambda: number, dt: number): number {
   return current + (target - current) * (1 - Math.exp(-lambda * dt));
@@ -96,8 +138,8 @@ function dampScalar(current: number, target: number, lambda: number, dt: number)
 
 /**
  * Pure, Three.js-free deterministic simulation core for Iron Bastion 3D.
- * Manages economy, waves, zero-GC pooled projectiles, enemy pathing, turret combat,
- * Aegis shield auras, and victory/defeat evaluation.
+ * Drives tower defense combat, Vampire Survivors-style XP level-ups & stackable 3-choice upgrades,
+ * cooldown tactical support skills, auto orbital satellite strikes, burn zones, and zero-GC projectiles.
  */
 export class GameSimulation {
   public readonly roadPath: RoadPath;
@@ -105,6 +147,7 @@ export class GameSimulation {
 
   public credits = STARTING_CREDITS;
   public baseHp = MAX_BASE_HP;
+  public maxBaseHp = MAX_BASE_HP;
   public score = 0;
   public currentWave = 0;
   public waveActive = false;
@@ -114,6 +157,20 @@ export class GameSimulation {
   public elapsedSeconds = 0;
   public waveTitle = '出撃待機';
   public pendingOutcome: 'victory' | 'defeat' | null = null;
+  public breachFlashTimer = 0;
+
+  // Vampire Survivors-style progression & cooldown tactical skills
+  public commanderLevel = 1;
+  public xp = 0;
+  public xpToNext = getXpRequiredForLevel(1);
+  public upgrades: UpgradeLevels = {};
+  public freeRerollsRemaining = 1;
+  public overdriveTimer = 0;
+  public orbitalCooldown = 0;
+  public orbitalMaxCooldown = 0;
+  public skills: TacticalSkillState[] = [];
+  public draft: DraftState | null = null;
+  public burnZones: BurnZone[] = [];
 
   public readonly towers = new Map<string, PlacedTower>();
   public readonly padToTowerId = new Map<string, string>();
@@ -125,8 +182,9 @@ export class GameSimulation {
   private nextId = 1;
   private bulletCursor = 0;
   private shellCursor = 0;
+  private burnTickAccum = 0;
+  private pendingWavePostDraft = false;
 
-  // Reusable scratch objects (zero per-step allocations)
   private readonly scratchSample: PathSample = {
     x: 0,
     z: 0,
@@ -161,16 +219,59 @@ export class GameSimulation {
         damage: 0,
         armorPierce: 0,
         splashRadius: 0,
+        isCrit: false,
         targetId: null,
         towerId: '',
       });
     }
+
+    this.initProgression();
+  }
+
+  private initProgression(): void {
+    this.commanderLevel = 1;
+    this.xp = 0;
+    this.xpToNext = getXpRequiredForLevel(1);
+    this.upgrades = {};
+    this.freeRerollsRemaining = 1;
+    this.overdriveTimer = 0;
+    this.orbitalCooldown = 0;
+    this.orbitalMaxCooldown = 0;
+    this.draft = null;
+    this.burnZones = [];
+    this.burnTickAccum = 0;
+    this.breachFlashTimer = 0;
+    this.pendingWavePostDraft = false;
+    this.skills = TACTICAL_SKILL_ORDER.map((id) => ({
+      id,
+      cooldownRemaining: 0,
+      maxCooldown: getEffectiveSkillCooldown(id, this.upgrades),
+    }));
+  }
+
+  public getSkillState(id: TacticalSkillId): TacticalSkillState {
+    return this.skills.find((s) => s.id === id) ?? this.skills[0];
+  }
+
+  public getMvpTower(): MvpTowerSummary | null {
+    let best: PlacedTower | null = null;
+    for (const tw of this.towers.values()) {
+      if (!best || tw.totalDamage > best.totalDamage) {
+        best = tw;
+      }
+    }
+    if (!best || best.totalDamage <= 0) return null;
+    return {
+      type: best.type,
+      level: best.level,
+      kills: best.kills,
+      totalDamage: Math.round(best.totalDamage),
+    };
   }
 
   public reset(): void {
     for (let i = this.enemies.length - 1; i >= 0; i--) {
-      const e = this.enemies[i];
-      this.events.onEnemyRemoved?.(e);
+      this.events.onEnemyRemoved?.(this.enemies[i]);
     }
     this.enemies.length = 0;
     this.enemyMap.clear();
@@ -184,6 +285,7 @@ export class GameSimulation {
     }
 
     this.credits = STARTING_CREDITS;
+    this.maxBaseHp = MAX_BASE_HP;
     this.baseHp = MAX_BASE_HP;
     this.score = 0;
     this.currentWave = 0;
@@ -195,10 +297,15 @@ export class GameSimulation {
     this.waveTitle = '防衛網構築フェーズ';
     this.pendingOutcome = null;
     this.nextId = 1;
+    this.initProgression();
     this.events.onStateChanged?.();
   }
 
-  public buildTower(padId: string, type: TowerType, elevation = 0.5): PlacedTower | null {
+  public buildTower(
+    padId: string,
+    type: TowerType,
+    elevation = 0.5
+  ): PlacedTower | null {
     if (this.padToTowerId.has(padId)) return null;
     if (!canAffordBuild(this.credits, type)) {
       this.events.onAnnouncement?.('軍資金が不足しています', 1.8);
@@ -229,6 +336,8 @@ export class GameSimulation {
       spinAngle: 0,
       muzzleFlashTimer: 0,
       kills: 0,
+      totalDamage: 0,
+      shotCounter: 0,
     };
 
     this.towers.set(id, tower);
@@ -278,8 +387,223 @@ export class GameSimulation {
     return true;
   }
 
+  public spawnBurnZone(x: number, z: number, radius: number, dps = 28, duration = 4.5): void {
+    if (this.burnZones.length >= 12) {
+      this.burnZones.shift();
+    }
+    this.burnZones.push({
+      id: `bz-${this.nextId++}`,
+      x,
+      z,
+      radius,
+      dps,
+      remaining: duration,
+      maxDuration: duration,
+    });
+  }
+
+  private damageMultiplierFor(enemy: EnemyUnit): number {
+    const cryoLv = getUpgradeLevel(this.upgrades, 'cryo_core');
+    if (enemy.slowTimer > 0 && cryoLv > 0) {
+      return 1 + cryoLv * 0.22;
+    }
+    return 1.0;
+  }
+
+  private shieldDamageMultiplier(): number {
+    const empLv = getUpgradeLevel(this.upgrades, 'emp_capacitor');
+    return 1 + empLv * 0.45;
+  }
+
+  private emitDamagePopup(
+    enemy: EnemyUnit,
+    amount: number,
+    baseKind: PopupKind,
+    mitigated: boolean
+  ): void {
+    const rounded = Math.round(amount);
+    if (rounded <= 0) return;
+    const kind: PopupKind = mitigated && baseKind === 'normal' ? 'mitigated' : baseKind;
+    this.events.onDamagePopup?.(enemy.x, 1.55, enemy.z, rounded, kind);
+  }
+
+  /**
+   * Executes one of the 3 cooldown-based Tactical Support Skills.
+   */
+  public useSkill(skillId: TacticalSkillId, target: SkillTargetPayload = {}): boolean {
+    if (this.draft || this.pendingOutcome) return false;
+    const def = TACTICAL_SKILLS[skillId];
+    const state = this.getSkillState(skillId);
+    if (!def || !state) return false;
+
+    if (state.cooldownRemaining > 0.05) {
+      this.events.onAnnouncement?.(`${def.name} クールダウン中`, 1.4);
+      return false;
+    }
+
+    const uplinkLv = getUpgradeLevel(this.upgrades, 'command_uplink');
+    const skillPowerMult = 1 + uplinkLv * 0.22;
+    const empLv = getUpgradeLevel(this.upgrades, 'emp_capacitor');
+    const incendiaryLv = getUpgradeLevel(this.upgrades, 'incendiary_cluster');
+
+    if (def.targetMode === 'ground') {
+      if (typeof target.x !== 'number' || typeof target.z !== 'number') return false;
+      const gx = target.x;
+      const gz = target.z;
+      const radius = (def.aoeRadius ?? 6.4) + (skillId === 'airstrike' ? incendiaryLv * 0.4 : 0);
+      const rSq = radius * radius;
+
+      if (skillId === 'airstrike') {
+        const strikeDmg = Math.round(145 * skillPowerMult);
+        for (let i = 0; i < this.enemies.length; i++) {
+          const e = this.enemies[i];
+          if (!e.alive || e.koTimer > 0) continue;
+          const dx = e.x - gx;
+          const dz = e.z - gz;
+          if (dx * dx + dz * dz <= rSq) {
+            const res = applyDamageToEnemy(
+              e,
+              strikeDmg,
+              0.6,
+              this.damageMultiplierFor(e),
+              this.shieldDamageMultiplier()
+            );
+            this.emitDamagePopup(e, res.totalDealt, 'blast', res.mitigated);
+            if (res.killed) this.handleEnemyKilled(e);
+          }
+        }
+        const burnDps = Math.round((26 + incendiaryLv * 10) * skillPowerMult);
+        this.spawnBurnZone(gx, gz, radius * 0.72, burnDps, 4.5);
+        this.events.onAirstrike?.(gx, gz, radius);
+        this.events.onAnnouncement?.('戦術空爆 着弾！', 1.8);
+      } else if (skillId === 'emp') {
+        const empDmg = Math.round(28 * skillPowerMult * (1 + empLv * 0.25));
+        const empSlowDur = 3.5 + empLv * 0.5;
+        for (let i = 0; i < this.enemies.length; i++) {
+          const e = this.enemies[i];
+          if (!e.alive || e.koTimer > 0) continue;
+          const dx = e.x - gx;
+          const dz = e.z - gz;
+          if (dx * dx + dz * dz <= rSq) {
+            const stripped = e.shield;
+            e.shield = 0;
+            applySlowToEnemy(e, 0.65, empSlowDur);
+            const res = applyDamageToEnemy(e, empDmg, 1.0, this.damageMultiplierFor(e), 1);
+            this.emitDamagePopup(e, stripped + res.totalDealt, 'cryo', false);
+            if (res.killed) this.handleEnemyKilled(e);
+          }
+        }
+        this.events.onEmpPulse?.(gx, gz, radius);
+        this.events.onAnnouncement?.('EMPパルス 炸裂！', 1.8);
+      }
+    } else if (skillId === 'overdrive') {
+      const duration = 5.0 + uplinkLv * 0.8;
+      this.overdriveTimer = Math.max(this.overdriveTimer, duration);
+      this.events.onOverdrive?.();
+      this.events.onAnnouncement?.(`弾薬過給 起動（連射2倍 / ${duration.toFixed(1)}秒）`, 2.0);
+    }
+
+    const maxCd = getEffectiveSkillCooldown(skillId, this.upgrades);
+    state.maxCooldown = maxCd;
+    state.cooldownRemaining = maxCd;
+    this.events.onStateChanged?.();
+    return true;
+  }
+
+  private openUpgradeDraft(source: 'levelup' | 'wave', waveNum: number): void {
+    const choices = generateUpgradeChoices(this.upgrades, Math.max(1, waveNum));
+    if (choices.length === 0) {
+      // All upgrades maxed -> award bonus credits instead
+      this.credits += SKIP_DRAFT_BONUS;
+      this.events.onAnnouncement?.(`全強化MAX！補給ボーナス +${SKIP_DRAFT_BONUS} CR`, 2.0);
+      return;
+    }
+    this.draft = {
+      source,
+      commanderLevel: this.commanderLevel,
+      waveNumber: waveNum,
+      choices,
+      rerollsUsed: 0,
+    };
+    this.events.onDraftOpened?.(this.draft);
+    this.events.onStateChanged?.();
+  }
+
+  public rerollDraft(): boolean {
+    if (!this.draft) return false;
+    const cost = getRerollCost(this.freeRerollsRemaining, this.draft.rerollsUsed);
+    if (this.credits < cost) {
+      this.events.onAnnouncement?.(`引き直し資金不足（必要 ${cost} CR）`, 1.6);
+      return false;
+    }
+
+    if (this.freeRerollsRemaining > 0) {
+      this.freeRerollsRemaining -= 1;
+    } else {
+      this.credits -= cost;
+    }
+    this.draft.rerollsUsed += 1;
+    this.draft.choices = generateUpgradeChoices(this.upgrades, Math.max(1, this.draft.waveNumber));
+    this.events.onStateChanged?.();
+    return true;
+  }
+
+  private finalizeDraft(): void {
+    const wasWaveDraft = this.draft?.source === 'wave' || this.pendingWavePostDraft;
+    this.draft = null;
+    if (wasWaveDraft && !this.waveActive && this.currentWave < WAVES.length) {
+      this.nextWaveCountdown = WAVE_PREP_DURATION;
+      this.pendingWavePostDraft = false;
+    }
+    this.events.onDraftClosed?.();
+    this.events.onStateChanged?.();
+  }
+
+  public pickUpgrade(upgradeId: UpgradeId): boolean {
+    if (!this.draft) return false;
+    const offer = this.draft.choices.find((c) => c.id === upgradeId);
+    if (!offer) return false;
+
+    const def = UPGRADE_CATALOG[upgradeId];
+    const nextLv = Math.min(def.maxLevel, offer.nextLevel);
+    this.upgrades[upgradeId] = nextLv;
+
+    // Immediate side effects of specific upgrades
+    if (upgradeId === 'citadel_nanobots') {
+      this.maxBaseHp += 2;
+      this.baseHp = Math.min(this.maxBaseHp, this.baseHp + 3);
+    } else if (upgradeId === 'command_uplink') {
+      for (const s of this.skills) {
+        const nextMax = getEffectiveSkillCooldown(s.id, this.upgrades);
+        s.maxCooldown = nextMax;
+        s.cooldownRemaining = Math.min(s.cooldownRemaining, nextMax);
+      }
+    } else if (upgradeId === 'orbital_protocol') {
+      const interval = getOrbitalProtocolInterval(nextLv);
+      this.orbitalMaxCooldown = interval;
+      if (nextLv === 1) {
+        // Trigger first auto orbital laser shortly after acquiring!
+        this.orbitalCooldown = 2.0;
+      } else {
+        this.orbitalCooldown = Math.min(this.orbitalCooldown, interval);
+      }
+    }
+
+    this.events.onAnnouncement?.(`強化獲得：${def.name} Lv.${nextLv}`, 2.2);
+    this.finalizeDraft();
+    return true;
+  }
+
+  public skipDraft(): boolean {
+    if (!this.draft) return false;
+    this.credits += SKIP_DRAFT_BONUS;
+    this.events.onAnnouncement?.(`補給クレジット獲得 +${SKIP_DRAFT_BONUS} CR`, 1.8);
+    this.finalizeDraft();
+    return true;
+  }
+
   public callNextWave(): boolean {
-    if (this.waveActive || this.currentWave >= WAVES.length) {
+    if (this.waveActive || this.draft || this.currentWave >= WAVES.length) {
       return false;
     }
 
@@ -314,7 +638,7 @@ export class GameSimulation {
     }
 
     this.events.onWaveStarted?.(waveDef.waveNumber, waveDef.title, earlyBonus);
-    this.events.onAnnouncement?.(`WAVE ${waveDef.waveNumber} — ${waveDef.title}`, 2.8);
+    this.events.onAnnouncement?.(`WAVE ${waveDef.waveNumber} — ${waveDef.title}`, 2.6);
     this.events.onStateChanged?.();
     return true;
   }
@@ -322,7 +646,7 @@ export class GameSimulation {
   private acquireProjectile(kind: 'bullet' | 'shell'): SimProjectile | null {
     const startIdx = kind === 'bullet' ? 0 : BULLET_POOL_SIZE;
     const size = kind === 'bullet' ? BULLET_POOL_SIZE : SHELL_POOL_SIZE;
-    let cursor = kind === 'bullet' ? this.bulletCursor : this.shellCursor;
+    const cursor = kind === 'bullet' ? this.bulletCursor : this.shellCursor;
 
     for (let n = 0; n < size; n++) {
       const idx = startIdx + ((cursor + n) % size);
@@ -332,22 +656,40 @@ export class GameSimulation {
         else this.shellCursor = (cursor + n + 1) % size;
         pr.active = true;
         pr.elapsed = 0;
+        pr.isCrit = false;
         return pr;
       }
     }
     return null;
   }
 
+  private grantXp(amount: number): void {
+    this.xp += amount;
+    if (this.xp >= this.xpToNext && !this.draft && !this.pendingOutcome) {
+      this.xp -= this.xpToNext;
+      this.commanderLevel += 1;
+      this.xpToNext = getXpRequiredForLevel(this.commanderLevel);
+      this.openUpgradeDraft('levelup', Math.max(1, this.currentWave));
+    }
+  }
+
   private handleEnemyKilled(enemy: EnemyUnit, killerTower?: PlacedTower): void {
     if (enemy.rewarded) return;
     enemy.rewarded = true;
-    this.credits += enemy.bounty;
+
+    const spoilsLv = getUpgradeLevel(this.upgrades, 'war_spoils');
+    const bounty = Math.round(enemy.bounty * (1 + spoilsLv * 0.18));
+    this.credits += bounty;
     this.score += enemy.scoreValue;
     this.kills += 1;
     if (killerTower) killerTower.kills += 1;
 
+    this.events.onCreditPopup?.(enemy.x, 1.8, enemy.z, bounty);
     const heavy = enemy.type === 'tank' || enemy.type === 'aegis';
     this.events.onEnemyKilled?.(enemy, heavy);
+
+    // Vampire Survivors-style XP progression toward mid-combat 3-choice level-ups
+    this.grantXp(getXpForEnemy(enemy.type));
     this.events.onStateChanged?.();
   }
 
@@ -358,8 +700,56 @@ export class GameSimulation {
     this.events.onEnemyRemoved?.(enemy);
   }
 
+  private fireAutoOrbitalStrike(): void {
+    const lv = getUpgradeLevel(this.upgrades, 'orbital_protocol');
+    if (lv <= 0) return;
+
+    // Pick highest-HP living enemy on the field
+    let best: EnemyUnit | null = null;
+    let bestScore = -1;
+    for (let i = 0; i < this.enemies.length; i++) {
+      const e = this.enemies[i];
+      if (!e.alive || e.koTimer > 0) continue;
+      const metric = e.hp + e.shield;
+      if (metric > bestScore) {
+        bestScore = metric;
+        best = e;
+      }
+    }
+    if (!best) return;
+
+    const radius = 4.6 + lv * 0.35;
+    const rSq = radius * radius;
+    const dmg = getOrbitalProtocolDamage(lv);
+    const gx = best.x;
+    const gz = best.z;
+
+    for (let i = 0; i < this.enemies.length; i++) {
+      const e = this.enemies[i];
+      if (!e.alive || e.koTimer > 0) continue;
+      const dx = e.x - gx;
+      const dz = e.z - gz;
+      if (dx * dx + dz * dz <= rSq) {
+        const res = applyDamageToEnemy(
+          e,
+          dmg,
+          1.0,
+          this.damageMultiplierFor(e),
+          this.shieldDamageMultiplier()
+        );
+        this.emitDamagePopup(e, res.totalDealt, 'pierce', false);
+        if (res.killed) this.handleEnemyKilled(e);
+      }
+    }
+
+    this.events.onOrbitalLaser?.(gx, gz, radius);
+    const interval = getOrbitalProtocolInterval(lv);
+    this.orbitalMaxCooldown = interval;
+    this.orbitalCooldown = interval;
+  }
+
   private fireTower(tower: PlacedTower, target: EnemyUnit): void {
-    const stats = getTowerStats(tower.type, tower.level);
+    const stats = getEffectiveTowerStats(tower, this.upgrades, this.overdriveTimer > 0);
     const muzzle = this.scratchMuzzle;
     if (this.events.getMuzzlePos) {
       this.events.getMuzzlePos(tower, muzzle);
@@ -375,6 +765,7 @@ export class GameSimulation {
 
     tower.recoil = tower.type === 'howitzer' ? 0.55 : tower.type === 'railgun' ? 0.45 : 0.16;
     tower.muzzleFlashTimer = tower.type === 'cryo' ? 0 : 0.065;
+    tower.shotCounter += 1;
 
     if (tower.type === 'cryo') {
       const rSq = stats.splashRadius * stats.splashRadius;
@@ -385,7 +776,15 @@ export class GameSimulation {
         const dz = e.z - tz;
         if (dx * dx + dz * dz <= rSq) {
           applySlowToEnemy(e, stats.slowFactor, stats.slowDuration);
-          const res = applyDamageToEnemy(e, stats.damage, stats.armorPierce);
+          const res = applyDamageToEnemy(
+            e,
+            stats.damage,
+            stats.armorPierce,
+            this.damageMultiplierFor(e),
+            this.shieldDamageMultiplier()
+          );
+          tower.totalDamage += res.totalDealt;
+          this.emitDamagePopup(e, res.totalDealt, 'cryo', res.mitigated);
           if (res.killed) this.handleEnemyKilled(e, tower);
         }
       }
@@ -394,16 +793,53 @@ export class GameSimulation {
     }
 
     if (tower.type === 'railgun') {
-      const res = applyDamageToEnemy(target, stats.damage, stats.armorPierce);
+      const res = applyDamageToEnemy(
+        target,
+        stats.damage,
+        stats.armorPierce,
+        this.damageMultiplierFor(target),
+        this.shieldDamageMultiplier()
+      );
+      tower.totalDamage += res.totalDealt;
+      this.emitDamagePopup(target, res.totalDealt, 'pierce', res.mitigated);
       this.events.onTowerFired?.(tower, target, muzzle.x, muzzle.y, muzzle.z, res.killed);
       if (res.killed) {
         this.handleEnemyKilled(target, tower);
+      }
+
+      // Railgun Overcharge shockwave splash
+      const railLv = getUpgradeLevel(this.upgrades, 'railgun_overcharge');
+      if (railLv > 0) {
+        const shockRadius = 3.6;
+        const rSq = shockRadius * shockRadius;
+        const shockDmg = stats.damage * (railLv * 0.2);
+        for (let i = 0; i < this.enemies.length; i++) {
+          const e = this.enemies[i];
+          if (e.id === target.id || !e.alive || e.koTimer > 0) continue;
+          const dx = e.x - tx;
+          const dz = e.z - tz;
+          if (dx * dx + dz * dz <= rSq) {
+            const sres = applyDamageToEnemy(
+              e,
+              shockDmg,
+              0.85,
+              this.damageMultiplierFor(e),
+              this.shieldDamageMultiplier()
+            );
+            tower.totalDamage += sres.totalDealt;
+            this.emitDamagePopup(e, sres.totalDealt, 'pierce', false);
+            if (sres.killed) this.handleEnemyKilled(e, tower);
+          }
+        }
       }
       return;
     }
 
     const dist = Math.hypot(tx - muzzle.x, ty - muzzle.y, tz - muzzle.z);
     if (tower.type === 'vulcan') {
+      const vulcanLv = getUpgradeLevel(this.upgrades, 'vulcan_barrage');
+      const critEvery = vulcanLv > 0 ? Math.max(2, 6 - vulcanLv) : 0;
+      const isCrit = critEvery > 0 && tower.shotCounter % critEvery === 0;
       const pr = this.acquireProjectile('bullet');
       if (pr) {
         pr.startX = muzzle.x;
@@ -417,9 +853,10 @@ export class GameSimulation {
         pr.posZ = muzzle.z;
         pr.duration = Math.max(0.06, dist / 54);
         pr.arcHeight = 0.15;
-        pr.damage = stats.damage;
+        pr.damage = isCrit ? stats.damage * 2 : stats.damage;
         pr.armorPierce = stats.armorPierce;
         pr.splashRadius = 0;
+        pr.isCrit = isCrit;
         pr.targetId = target.id;
         pr.towerId = tower.id;
       }
@@ -444,6 +881,7 @@ export class GameSimulation {
       pr.damage = stats.damage;
       pr.armorPierce = stats.armorPierce;
       pr.splashRadius = stats.splashRadius;
+      pr.isCrit = false;
       pr.targetId = target.id;
       pr.towerId = tower.id;
     }
@@ -451,8 +889,31 @@ export class GameSimulation {
   }
 
   public step(simDt: number): void {
-    if (this.pendingOutcome) return;
+    if (this.pendingOutcome || this.draft) return;
     this.elapsedSeconds += simDt;
+
+    if (this.overdriveTimer > 0) {
+      this.overdriveTimer = Math.max(0, this.overdriveTimer - simDt);
+    }
+    if (this.breachFlashTimer > 0) {
+      this.breachFlashTimer = Math.max(0, this.breachFlashTimer - simDt);
+    }
+
+    // Tick tactical support skill cooldowns (also cool down smoothly between waves)
+    for (let i = 0; i < this.skills.length; i++) {
+      if (this.skills[i].cooldownRemaining > 0) {
+        this.skills[i].cooldownRemaining = Math.max(0, this.skills[i].cooldownRemaining - simDt);
+      }
+    }
+
+    // Auto Orbital Satellite Protocol (Vampire Survivors auto-weapon!)
+    const orbitalLv = getUpgradeLevel(this.upgrades, 'orbital_protocol');
+    if (orbitalLv > 0 && this.waveActive) {
+      this.orbitalCooldown -= simDt;
+      if (this.orbitalCooldown <= 0 && this.enemies.some((e) => e.alive && e.koTimer === 0)) {
+        this.fireAutoOrbitalStrike();
+      }
+    }
 
     // 1. Wave Countdown & Spawning
     if (!this.waveActive && this.currentWave > 0 && this.currentWave < WAVES.length) {
@@ -480,7 +941,45 @@ export class GameSimulation {
       }
     }
 
-    // 2. Enemy Pathing, Aegis Aura, KO Decay & Base Breach
+    // 2. Burn Zones
+    if (this.burnZones.length > 0) {
+      this.burnTickAccum += simDt;
+      const shouldTick = this.burnTickAccum >= 0.4;
+      if (shouldTick) this.burnTickAccum -= 0.4;
+
+      for (let b = this.burnZones.length - 1; b >= 0; b--) {
+        const zone = this.burnZones[b];
+        zone.remaining -= simDt;
+        if (shouldTick) {
+          const rSq = zone.radius * zone.radius;
+          const tickDmg = zone.dps * 0.4;
+          for (let j = 0; j < this.enemies.length; j++) {
+            const e = this.enemies[j];
+            if (!e.alive || e.koTimer > 0) continue;
+            const dx = e.x - zone.x;
+            const dz = e.z - zone.z;
+            if (dx * dx + dz * dz <= rSq) {
+              e.burnTimer = Math.max(e.burnTimer, 0.75);
+              e.burnDps = zone.dps;
+              const res = applyDamageToEnemy(
+                e,
+                tickDmg,
+                0.65,
+                this.damageMultiplierFor(e),
+                this.shieldDamageMultiplier()
+              );
+              this.emitDamagePopup(e, res.totalDealt, 'burn', false);
+              if (res.killed) this.handleEnemyKilled(e);
+            }
+          }
+        }
+        if (zone.remaining <= 0) {
+          this.burnZones.splice(b, 1);
+        }
+      }
+    }
+
+    // 3. Enemy Pathing, Aegis Aura, KO Decay & Base Breach
     const sample = this.scratchSample;
     for (let i = this.enemies.length - 1; i >= 0; i--) {
       const e = this.enemies[i];
@@ -498,6 +997,11 @@ export class GameSimulation {
       if (e.slowTimer > 0) {
         e.slowTimer = Math.max(0, e.slowTimer - simDt);
         if (e.slowTimer === 0) e.slowFactor = 0;
+      }
+
+      if (e.burnTimer > 0) {
+        e.burnTimer = Math.max(0, e.burnTimer - simDt);
+        if (e.burnTimer === 0) e.burnDps = 0;
       }
 
       if (e.hitFlashTimer > 0) {
@@ -521,6 +1025,7 @@ export class GameSimulation {
         e.reachedBase = true;
         this.baseHp = Math.max(0, this.baseHp - e.baseDamage);
         this.damageTaken += e.baseDamage;
+        this.breachFlashTimer = 0.65;
         this.events.onBaseBreached?.(e);
         this.events.onAnnouncement?.(`防衛線突破！拠点耐久 -${e.baseDamage}`, 2.0);
         this.removeEnemyAt(i);
@@ -540,14 +1045,15 @@ export class GameSimulation {
       e.heading = sample.heading;
     }
 
-    // 3. Turret Targeting, Smooth Yaw Tracking, Firing & Recoil Recovery
+    // 4. Turret Targeting, Smooth Yaw Tracking, Firing & Recoil Recovery
+    const overdriveActive = this.overdriveTimer > 0;
     for (const tower of this.towers.values()) {
-      const stats = getTowerStats(tower.type, tower.level);
+      const stats = getEffectiveTowerStats(tower, this.upgrades, overdriveActive);
       tower.cooldown = Math.max(0, tower.cooldown - simDt);
       tower.recoil = dampScalar(tower.recoil, 0, 14, simDt);
       tower.muzzleFlashTimer = Math.max(0, tower.muzzleFlashTimer - simDt);
 
-      const target = selectTowerTarget(tower, this.enemies);
+      const target = selectTowerTarget(tower, this.enemies, stats.range);
       if (target) {
         if (tower.type !== 'cryo') {
           const desiredYaw = Math.atan2(target.x - tower.x, target.z - tower.z);
@@ -560,14 +1066,15 @@ export class GameSimulation {
         if (tower.type === 'vulcan') {
           tower.spinAngle += simDt * 18;
         }
-        if (tower.cooldown <= 0) {
+        if (tower.cooldown <= 0 && !this.draft) {
           this.fireTower(tower, target);
           tower.cooldown = 1 / stats.fireRate;
         }
       }
     }
 
-    // 4. Pooled Projectiles & Ballistic Detonations
+    // 5. Pooled Projectiles & Ballistic Detonations
+    const incendiaryLv = getUpgradeLevel(this.upgrades, 'incendiary_cluster');
     for (let i = 0; i < this.projectiles.length; i++) {
       const pr = this.projectiles[i];
       if (!pr.active) continue;
@@ -591,6 +1098,15 @@ export class GameSimulation {
         const killer = this.towers.get(pr.towerId);
         if (pr.splashRadius > 0) {
           this.events.onShellImpact?.(pr.endX, pr.endY, pr.endZ, pr.splashRadius);
+          if (incendiaryLv > 0) {
+            this.spawnBurnZone(
+              pr.endX,
+              pr.endZ,
+              Math.max(2.6, pr.splashRadius * 0.72),
+              22 + incendiaryLv * 10,
+              3.8
+            );
+          }
           const rSq = pr.splashRadius * pr.splashRadius;
           for (let j = 0; j < this.enemies.length; j++) {
             const e = this.enemies[j];
@@ -600,14 +1116,30 @@ export class GameSimulation {
             const dSq = dx * dx + dz * dz;
             if (dSq <= rSq) {
               const falloff = 1 - (Math.sqrt(dSq) / pr.splashRadius) * 0.4;
-              const res = applyDamageToEnemy(e, pr.damage * falloff, pr.armorPierce);
+              const res = applyDamageToEnemy(
+                e,
+                pr.damage * falloff,
+                pr.armorPierce,
+                this.damageMultiplierFor(e),
+                this.shieldDamageMultiplier()
+              );
+              if (killer) killer.totalDamage += res.totalDealt;
+              this.emitDamagePopup(e, res.totalDealt, 'blast', res.mitigated);
               if (res.killed) this.handleEnemyKilled(e, killer);
             }
           }
         } else if (pr.targetId) {
           const target = this.enemyMap.get(pr.targetId);
           if (target && target.alive && target.koTimer === 0) {
-            const res = applyDamageToEnemy(target, pr.damage, pr.armorPierce);
+            const res = applyDamageToEnemy(
+              target,
+              pr.damage,
+              pr.armorPierce,
+              this.damageMultiplierFor(target),
+              this.shieldDamageMultiplier()
+            );
+            if (killer) killer.totalDamage += res.totalDealt;
+            this.emitDamagePopup(target, res.totalDealt, pr.isCrit ? 'crit' : 'normal', res.mitigated);
             this.events.onBulletImpact?.(pr.endX, pr.endY, pr.endZ);
             if (res.killed) this.handleEnemyKilled(target, killer);
           }
@@ -617,21 +1149,35 @@ export class GameSimulation {
       }
     }
 
-    // 5. Wave Clear & Victory / Defeat Evaluation
+    // 6. Wave Clear -> Post-Wave 3-Choice Upgrade & Victory / Defeat Evaluation
     if (this.waveActive && this.spawnQueue.length === 0 && this.enemies.length === 0) {
       this.waveActive = false;
       const clearedWave = WAVES[this.currentWave - 1];
       if (clearedWave) {
-        this.credits += clearedWave.clearBonus;
-        this.score += clearedWave.clearBonus * 3;
-        if (this.currentWave < WAVES.length) {
-          this.nextWaveCountdown = WAVE_PREP_DURATION;
-          this.events.onAnnouncement?.(
-            `WAVE ${clearedWave.waveNumber} 撃退成功！報酬 +${clearedWave.clearBonus} CR`,
-            2.8
-          );
+        const spoilsLv = getUpgradeLevel(this.upgrades, 'war_spoils');
+        const bonus = Math.round(clearedWave.clearBonus * (1 + spoilsLv * 0.15));
+        this.credits += bonus;
+        this.score += bonus * 3;
+
+        const nanoLv = getUpgradeLevel(this.upgrades, 'citadel_nanobots');
+        if (nanoLv > 0) {
+          this.baseHp = Math.min(this.maxBaseHp, this.baseHp + nanoLv);
         }
-        this.events.onWaveCleared?.(clearedWave.waveNumber, clearedWave.clearBonus);
+
+        if (this.currentWave < WAVES.length && this.baseHp > 0) {
+          this.events.onAnnouncement?.(
+            `WAVE ${clearedWave.waveNumber} 撃退！報酬 +${bonus} CR`,
+            2.4
+          );
+          this.events.onWaveCleared?.(clearedWave.waveNumber, bonus);
+          if (!this.draft) {
+            this.openUpgradeDraft('wave', clearedWave.waveNumber);
+          } else {
+            this.pendingWavePostDraft = true;
+          }
+        } else {
+          this.events.onWaveCleared?.(clearedWave.waveNumber, bonus);
+        }
       }
       this.events.onStateChanged?.();
     }

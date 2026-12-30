@@ -3,29 +3,52 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { Sky } from 'three/addons/objects/Sky.js';
 import { TacticalAudio } from './audio';
 import { CameraRig } from './cameraRig';
-import { MAX_BASE_HP, WAVES } from './config';
+import { WAVES } from './config';
 import { EnemyRigPool } from './enemyPool';
 import { GeometryCache } from './geometryCache';
 import { MaterialLibrary, createMaterialLibrary } from './materials';
 import { PlacementOverlay } from './placementOverlay';
-import { buildRoadPath, getEffectiveEnemySpeed, getTowerStats } from './rules';
+import { buildRoadPath, getEffectiveEnemySpeed, getEffectiveTowerStats } from './rules';
 import { GameSimulation, MuzzlePos } from './simulation';
 import { loadRecords, saveRunRecord } from './storage';
 import {
   EnemyScreenMarker,
   EnemyUnit,
+  FloatingPopup,
   GamePhase,
   HudSnapshot,
   PlacedTower,
+  PopupKind,
+  RadialAnchorState,
+  TacticalSkillDefinition,
+  TacticalSkillId,
   TargetPriority,
   TowerType,
+  UpgradeId,
+  WorldOverlayState,
 } from './types';
+import { TACTICAL_SKILLS } from './upgrades';
 import { EnemyRig, TurretRig, createTurretMesh, syncTurretLevelVisuals } from './unitBuilders';
 import { VfxSystem } from './vfxSystem';
 import { PadVisual, WorldHandles, buildCanyonWorld } from './worldBuilder';
 
 const _vec3A = new THREE.Vector3();
 const _vec3Proj = new THREE.Vector3();
+const _groundHit = new THREE.Vector3();
+
+const MAX_ACTIVE_POPUPS = 36;
+const SPAWN_GATE_WORLD = new THREE.Vector3(-28.5, 5.4, -19.5);
+
+interface ActivePopup {
+  id: number;
+  worldX: number;
+  worldY: number;
+  worldZ: number;
+  text: string;
+  kind: PopupKind;
+  elapsed: number;
+  duration: number;
+}
 
 function detectSoftwareWebGL(): boolean {
   try {
@@ -44,14 +67,14 @@ function detectSoftwareWebGL(): boolean {
 
 export interface EngineCallbacks {
   onHudUpdate: (snapshot: HudSnapshot) => void;
-  onMarkersUpdate: (markers: EnemyScreenMarker[]) => void;
+  onOverlayUpdate: (overlay: WorldOverlayState) => void;
 }
 
 /**
- * Lean Three.js & DOM presentation orchestrator for Iron Bastion 3D.
- * Delegates all rules/combat/waves to GameSimulation, 3D enemy recycling to EnemyRigPool,
- * placement previews to PlacementOverlay, instanced combat FX to VfxSystem,
- * camera controls to CameraRig, and Web Audio synthesis to TacticalAudio.
+ * Three.js & DOM presentation orchestrator for Iron Bastion 3D.
+ * Drives Vampire Survivors-style 3-choice upgrades, cooldown tactical support skills
+ * (with 0.2x tactical slow-mo + 3D strike reticle), pause-time live editing & camera control,
+ * viewport-clamped world-space Radial Menus, always-readable enemy HUD tags, and pooled combat VFX.
  */
 export class TowerDefenseEngine {
   private container: HTMLElement;
@@ -74,15 +97,23 @@ export class TowerDefenseEngine {
   // Presentation state
   private phase: GamePhase = 'title';
   private bestScore = 0;
-  private speedMultiplier: 1 | 2 = 1;
+  private speedMultiplier: 1 | 2 | 3 = 1;
   private selectedBuildType: TowerType = 'vulcan';
   private selectedTowerId: string | null = null;
   private hoveredPadId: string | null = null;
+  private radialPadId: string | null = null;
+  private radialPreviewType: TowerType | null = null;
+  private armedSkillId: TacticalSkillId | null = null;
+  private groundCursor: { x: number; z: number } | null = null;
   private announcement: string | null = null;
   private announcementTimer = 0;
   private visualTime = 0;
   private hitstopTimer = 0;
   private outcomeDelayTimer = 0;
+
+  // Floating 3D combat popups
+  private activePopups: ActivePopup[] = [];
+  private nextPopupId = 1;
 
   // 3D Entity Rig Maps
   private towerRigs = new Map<string, TurretRig>();
@@ -93,16 +124,17 @@ export class TowerDefenseEngine {
   // Input & loop bookkeeping
   private raycaster = new THREE.Raycaster();
   private pointerNdc = new THREE.Vector2();
+  private groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -0.15);
   private keysHeld = new Set<string>();
   private pointerDownPos = { x: 0, y: 0 };
   private lastHoverRaycast = 0;
   private frameId = 0;
-  private disposed = false;
-  private lastFrameMs = 0;
+  private lastFrameMs = performance.now();
   private lastHudEmitMs = 0;
-  private lastMarkerEmitMs = 0;
-  private prevHadMarkers = false;
+  private lastOverlayEmitMs = 0;
   private hudDirty = true;
+  private overlayDirty = true;
+  private disposed = false;
   private resizeObserver: ResizeObserver;
   private canvasRect = { left: 0, top: 0, width: 1280, height: 720 };
 
@@ -111,17 +143,18 @@ export class TowerDefenseEngine {
     this.callbacks = callbacks;
     this.bestScore = loadRecords().bestScore;
     this.isSoftwareGl = detectSoftwareWebGL();
+
     const roadPath = buildRoadPath();
 
-    // 1. WebGLRenderer with Software-WebGL Guard
+    // 1. WebGLRenderer
     this.renderer = new THREE.WebGLRenderer({
       antialias: !this.isSoftwareGl,
       powerPreference: 'high-performance',
     });
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.isSoftwareGl ? 1 : 2));
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.04;
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    this.renderer.toneMappingExposure = 1.02;
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.domElement.style.display = 'block';
@@ -129,38 +162,34 @@ export class TowerDefenseEngine {
     this.renderer.domElement.style.height = '100%';
     this.container.appendChild(this.renderer.domElement);
 
-    // 2. Scene, Golden-Hour Horizon Fog, Procedural Sky & PMREM Environment
+    // 2. Scene, Sky, IBL & Golden-Hour Atmospheric Depth
     this.scene = new THREE.Scene();
-    const horizonHex = 0xc3ae92;
-    this.scene.background = new THREE.Color(horizonHex);
-    this.scene.fog = new THREE.FogExp2(horizonHex, 0.0082);
+    this.scene.background = new THREE.Color(0xcab69b);
+    this.scene.fog = new THREE.FogExp2(0xd8c3a5, 0.0055);
+
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.pmremTarget = pmrem.fromScene(new RoomEnvironment(), 0.04);
+    this.scene.environment = this.pmremTarget.texture;
+    this.scene.environmentIntensity = 0.52;
+    pmrem.dispose();
 
     this.sky = new Sky();
-    this.sky.scale.setScalar(450);
+    this.sky.scale.setScalar(450000);
     const skyUniforms = this.sky.material.uniforms;
-    skyUniforms['rayleigh'].value = 1.9;
-    skyUniforms['mieCoefficient'].value = 0.016;
-    skyUniforms['mieDirectionalG'].value = 0.84;
-    skyUniforms['sunPosition'].value.setFromSphericalCoords(
-      1,
-      THREE.MathUtils.degToRad(72),
-      THREE.MathUtils.degToRad(132)
-    );
+    skyUniforms.turbidity.value = 6.2;
+    skyUniforms.rayleigh.value = 1.65;
+    skyUniforms.mieCoefficient.value = 0.006;
+    skyUniforms.mieDirectionalG.value = 0.78;
+    const sunDir = new THREE.Vector3();
+    sunDir.setFromSphericalCoords(1, THREE.MathUtils.degToRad(71), THREE.MathUtils.degToRad(138));
+    skyUniforms.sunPosition.value.copy(sunDir);
     this.scene.add(this.sky);
 
-    const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
-    const roomEnv = new RoomEnvironment();
-    this.pmremTarget = pmremGenerator.fromScene(roomEnv, 0.04);
-    this.scene.environment = this.pmremTarget.texture;
-    roomEnv.dispose();
-    pmremGenerator.dispose();
+    // 3. Three-Point Natural Military Daylight Lighting
+    const hemi = new THREE.HemisphereLight(0xeef5ff, 0x7c5d41, 0.85);
+    this.scene.add(hemi);
 
-    // 3. Golden-Hour 3-Point Lighting Rig (1 shadow caster)
-    const hemiLight = new THREE.HemisphereLight(0x88b4de, 0x453526, 0.76);
-    hemiLight.position.set(0, 60, 0);
-    this.scene.add(hemiLight);
-
-    const sunKey = new THREE.DirectionalLight(0xffd7a3, 2.65);
+    const sunKey = new THREE.DirectionalLight(0xffe1b4, 2.35);
     sunKey.position.set(46, 44, -34);
     sunKey.castShadow = !this.isSoftwareGl;
     sunKey.shadow.mapSize.width = 1024;
@@ -223,37 +252,46 @@ export class TowerDefenseEngine {
         }
         this.scene.add(rig.root);
         this.towerRigs.set(tower.id, rig);
-        this.selectedTowerId = tower.id;
+        this.selectedTowerId = null;
+        this.radialPadId = null;
+        this.radialPreviewType = null;
         this.audio.playBuild();
         this.syncOverlay();
+        this.emitWorldOverlay(true);
       },
       onTowerUpgraded: (tower) => {
         const rig = this.towerRigs.get(tower.id);
         if (rig) {
           syncTurretLevelVisuals(rig, tower.level);
-          const pos = rig.root.position;
-          this.vfx.spawnBurst(pos.x, pos.y, pos.z, 0x38bdf8, 16, 4.8, 0.55);
-          this.vfx.triggerFlash(pos.x, pos.y, pos.z, 0x38bdf8, 6.0, 0.12);
+          this.vfx.spawnBurst(tower.x, tower.elevation + 1.1, tower.z, 0xf2ca6b, 16, 4.5, 0.55);
+          this.vfx.spawnShockwave(tower.x, tower.elevation + 0.35, tower.z, 2.8, 0xe5a93c, 0.35);
         }
         this.audio.playUpgrade();
         this.syncOverlay();
+        this.emitWorldOverlay(true);
       },
       onTowerSold: (tower) => {
         const rig = this.towerRigs.get(tower.id);
         if (rig) {
-          const pos = rig.root.position;
-          this.vfx.spawnBurst(pos.x, pos.y, pos.z, 0xd4a359, 10, 3.2, 0.4);
           this.scene.remove(rig.root);
           this.towerRigs.delete(tower.id);
         }
-        this.selectedTowerId = null;
+        this.vfx.spawnBurst(tower.x, tower.elevation + 0.6, tower.z, 0x94a3b8, 12, 3.4, 0.45);
+        if (this.selectedTowerId === tower.id) {
+          this.selectedTowerId = null;
+        }
+        this.radialPadId = null;
+        this.radialPreviewType = null;
         this.audio.playSell();
         this.syncOverlay();
+        this.emitWorldOverlay(true);
       },
       onEnemySpawned: (enemy) => {
         const rig = this.enemyPool.acquire(enemy.type);
-        rig.root.position.set(enemy.x, 0.08, enemy.z);
+        rig.root.position.set(enemy.x, 0.095, enemy.z);
         rig.root.rotation.y = enemy.heading;
+        rig.shieldMesh.visible = enemy.shield > 0;
+        rig.frostMesh.visible = false;
         this.enemyRigs.set(enemy.id, rig);
       },
       onEnemyRemoved: (enemy) => {
@@ -264,63 +302,111 @@ export class TowerDefenseEngine {
         }
       },
       onEnemyKilled: (enemy, heavy) => {
+        this.vfx.spawnBurst(enemy.x, 0.85, enemy.z, heavy ? 0xff7b29 : 0xf59e0b, heavy ? 22 : 12, heavy ? 7.8 : 5.4, 0.58);
+        this.vfx.spawnBurst(enemy.x, 0.9, enemy.z, 0x2a2520, heavy ? 10 : 5, 3.5, 0.72);
+        this.vfx.spawnShockwave(enemy.x, 0.25, enemy.z, heavy ? 4.4 : 2.5, 0xff8a2b, 0.36);
+        this.vfx.triggerFlash(enemy.x, 1.4, enemy.z, 0xff8a2b, heavy ? 11 : 6, 0.12);
         this.audio.playExplosion(heavy);
-        this.vfx.spawnBurst(enemy.x, 0.9, enemy.z, 0xf97316, heavy ? 22 : 13, heavy ? 7.5 : 5.4, heavy ? 0.65 : 0.45, 11);
-        this.vfx.spawnBurst(enemy.x, 0.9, enemy.z, 0x333840, heavy ? 12 : 7, 3.2, 0.75, -1.5);
-        this.vfx.spawnShockwave(enemy.x, 0.25, enemy.z, heavy ? 3.8 : 2.2, 0xf59e0b, 0.34);
-        this.vfx.spawnScorch(enemy.x, enemy.z, heavy ? 2.1 : 1.35);
-        this.vfx.triggerFlash(enemy.x, 0.8, enemy.z, 0xff8c2b, heavy ? 9.0 : 6.0, 0.12);
         if (heavy) {
-          this.cameraRig.addTrauma(0.34);
           this.hitstopTimer = Math.max(this.hitstopTimer, 0.045);
+          this.cameraRig.addTrauma(0.32);
         }
       },
       onBaseBreached: (enemy) => {
-        this.cameraRig.addTrauma(0.4);
+        this.vfx.spawnBurst(enemy.x, 1.2, enemy.z, 0xef4444, 18, 6.5, 0.55);
+        this.vfx.triggerFlash(25.5, 2.5, 17, 0xef4444, 11, 0.18);
+        this.cameraRig.addTrauma(0.42);
         this.audio.playBaseHit();
-        this.vfx.spawnShockwave(enemy.x, 0.8, enemy.z, 4.5, 0xef4444, 0.4);
       },
       onAegisPulse: (enemy) => {
-        this.vfx.spawnShockwave(enemy.x, 0.3, enemy.z, 7.2, 0x38bdf8, 0.45);
+        this.vfx.spawnShockwave(enemy.x, 0.4, enemy.z, 7.2, 0x38bdf8, 0.48);
       },
       onTowerFired: (tower, target, mx, my, mz, killedInstant) => {
-        const stats = getTowerStats(tower.type, tower.level);
+        const stats = getEffectiveTowerStats(tower, this.sim.upgrades, this.sim.overdriveTimer > 0);
         if (tower.type === 'cryo') {
+          this.vfx.spawnShockwave(target.x, 0.35, target.z, stats.splashRadius, 0x60a5fa, 0.35);
+          this.vfx.spawnBurst(target.x, 0.8, target.z, 0x93c5fd, 10, 4.2, 0.4);
           this.audio.playCryo();
-          this.vfx.spawnShockwave(target.x, 0.22, target.z, stats.splashRadius, 0x60a5fa, 0.42);
-          this.vfx.spawnBurst(target.x, 0.85, target.z, 0x93c5fd, 12, 4.2, 0.5, 4);
-          this.vfx.triggerFlash(target.x, 0.4, target.z, 0x60a5fa, 5.2, 0.11);
         } else if (tower.type === 'railgun') {
-          this.audio.playRailgun();
           this.vfx.spawnRailBeam(mx, my, mz, target.x, 0.85, target.z, 0.22);
-          this.vfx.triggerFlash(mx, my, mz, 0x38bdf8, 7.5, 0.11);
-          this.vfx.spawnBurst(target.x, 0.85, target.z, 0x7dd3fc, 14, 6.5, 0.35, 8);
+          this.vfx.spawnBurst(target.x, 0.9, target.z, 0x7dd3fc, 14, 6.5, 0.42);
+          this.vfx.triggerFlash(mx, my, mz, 0x38bdf8, 8, 0.09);
+          this.audio.playRailgun();
+          this.cameraRig.addTrauma(0.18);
           if (killedInstant) {
-            this.hitstopTimer = Math.max(this.hitstopTimer, 0.035);
-            this.cameraRig.addTrauma(0.22);
+            this.hitstopTimer = Math.max(this.hitstopTimer, 0.04);
           }
         } else if (tower.type === 'vulcan') {
+          this.vfx.triggerFlash(mx, my, mz, 0xffc86b, 4.2, 0.05);
           this.audio.playVulcan();
-          this.vfx.triggerFlash(mx, my, mz, 0xffd166, 3.8, 0.06);
         } else {
+          this.vfx.spawnBurst(mx, my, mz, 0xd4c6b0, 6, 3.2, 0.32);
+          this.vfx.triggerFlash(mx, my, mz, 0xff9b38, 7, 0.08);
           this.audio.playHowitzer();
-          this.vfx.triggerFlash(mx, my, mz, 0xff9238, 6.5, 0.1);
+          this.cameraRig.addTrauma(0.1);
         }
       },
       onShellImpact: (x, y, z, splashRadius) => {
-        this.audio.playExplosion(false);
-        this.vfx.spawnBurst(x, y, z, 0xfb923c, 16, 6.2, 0.5, 10);
-        this.vfx.spawnBurst(x, y, z, 0x3b3f46, 8, 2.8, 0.68, -1.2);
-        this.vfx.spawnShockwave(x, 0.24, z, splashRadius, 0xf97316, 0.34);
-        this.vfx.spawnScorch(x, z, 1.85);
-        this.vfx.triggerFlash(x, 0.6, z, 0xff7b24, 7.0, 0.11);
-        this.cameraRig.addTrauma(0.14);
+        this.vfx.spawnBurst(x, y, z, 0xff7b29, 16, 7.2, 0.52);
+        this.vfx.spawnBurst(x, y + 0.3, z, 0x3a322a, 8, 3.4, 0.65);
+        this.vfx.spawnShockwave(x, 0.28, z, splashRadius, 0xf97316, 0.36);
+        this.vfx.triggerFlash(x, y + 0.6, z, 0xff7b29, 10, 0.12);
+        this.audio.playExplosion(true);
+        this.cameraRig.addTrauma(0.22);
       },
       onBulletImpact: (x, y, z) => {
-        this.vfx.spawnBurst(x, y, z, 0xfde047, 5, 4.2, 0.24, 9);
+        this.vfx.spawnBurst(x, y, z, 0xf5c869, 4, 3.5, 0.22);
+      },
+      onAirstrike: (x, z, radius) => {
+        this.vfx.spawnAirstrike(x, z, radius);
+        this.audio.playExplosion(true);
+        this.cameraRig.addTrauma(0.42);
+      },
+      onEmpPulse: (x, z, radius) => {
+        this.vfx.spawnEmpPulse(x, z, radius);
+        this.audio.playCryo();
+        this.cameraRig.addTrauma(0.2);
+      },
+      onOrbitalLaser: (x, z, radius) => {
+        this.vfx.spawnOrbitalLaser(x, z, radius);
+        this.audio.playRailgun();
+        this.cameraRig.addTrauma(0.32);
+      },
+      onOverdrive: () => {
+        this.audio.playUpgrade();
+        for (const tw of this.sim.towers.values()) {
+          this.vfx.spawnShockwave(tw.x, tw.elevation + 0.4, tw.z, 2.6, 0xf59e0b, 0.4);
+        }
+      },
+      onDamagePopup: (x, y, z, amount, kind) => {
+        const label = kind === 'crit' ? `${amount}!` : `${amount}`;
+        this.pushPopup(x, y, z, label, kind, kind === 'pierce' || kind === 'blast' || kind === 'crit' ? 0.92 : 0.72);
+      },
+      onCreditPopup: (x, y, z, amount) => {
+        this.pushPopup(x, y + 0.35, z, `+${amount} CR`, 'credit', 1.05);
       },
       onWaveStarted: () => {
         this.audio.playWaveStart();
+        this.overlayDirty = true;
+      },
+      onDraftOpened: () => {
+        this.armedSkillId = null;
+        this.radialPadId = null;
+        this.radialPreviewType = null;
+        this.selectedTowerId = null;
+        this.groundCursor = null;
+        this.audio.playUpgrade();
+        this.setPhase('draft');
+        this.syncOverlay();
+        this.emitHud(true);
+        this.emitWorldOverlay(true);
+      },
+      onDraftClosed: () => {
+        this.setPhase('playing');
+        this.lastFrameMs = performance.now();
+        this.syncOverlay();
+        this.emitHud(true);
+        this.emitWorldOverlay(true);
       },
       onAnnouncement: (text, duration) => {
         this.showAnnouncement(text, duration);
@@ -354,11 +440,41 @@ export class TowerDefenseEngine {
     this.scheduleNextTick();
   }
 
+  private pushPopup(
+    worldX: number,
+    worldY: number,
+    worldZ: number,
+    text: string,
+    kind: PopupKind,
+    duration: number
+  ): void {
+    if (this.activePopups.length >= MAX_ACTIVE_POPUPS) {
+      this.activePopups.shift();
+    }
+    const jitterX = (Math.random() - 0.5) * 0.9;
+    const jitterZ = (Math.random() - 0.5) * 0.9;
+    this.activePopups.push({
+      id: this.nextPopupId++,
+      worldX: worldX + jitterX,
+      worldY,
+      worldZ: worldZ + jitterZ,
+      text,
+      kind,
+      elapsed: 0,
+      duration,
+    });
+  }
+
+  private getArmedSkillDef(): TacticalSkillDefinition | null {
+    return this.armedSkillId ? TACTICAL_SKILLS[this.armedSkillId] : null;
+  }
+
   private bindEvents(): void {
     const dom = this.renderer.domElement;
-    dom.addEventListener('pointermove', this.onPointerMove);
+    window.addEventListener('pointermove', this.onPointerMove);
     dom.addEventListener('pointerdown', this.onPointerDown);
     dom.addEventListener('pointerup', this.onPointerUp);
+    dom.addEventListener('contextmenu', this.onContextMenu);
     dom.addEventListener('webglcontextlost', this.onContextLost);
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
@@ -368,15 +484,25 @@ export class TowerDefenseEngine {
 
   private unbindEvents(): void {
     const dom = this.renderer.domElement;
-    dom.removeEventListener('pointermove', this.onPointerMove);
+    window.removeEventListener('pointermove', this.onPointerMove);
     dom.removeEventListener('pointerdown', this.onPointerDown);
     dom.removeEventListener('pointerup', this.onPointerUp);
+    dom.removeEventListener('contextmenu', this.onContextMenu);
     dom.removeEventListener('webglcontextlost', this.onContextLost);
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('blur', this.onWindowBlur);
     document.removeEventListener('visibilitychange', this.onVisibilityChange);
   }
+
+  private onContextMenu = (e: MouseEvent): void => {
+    e.preventDefault();
+    if (this.armedSkillId) {
+      this.cancelSkill();
+    } else if (this.radialPadId || this.selectedTowerId) {
+      this.closeRadial();
+    }
+  };
 
   private onContextLost = (e: Event): void => {
     e.preventDefault();
@@ -399,22 +525,46 @@ export class TowerDefenseEngine {
     this.keysHeld.delete(e.code);
   };
 
-  private raycastPad(clientX: number, clientY: number): PadVisual | null {
+  private updateRayFromClient(clientX: number, clientY: number): void {
     const r = this.canvasRect;
     this.pointerNdc.x = ((clientX - r.left) / Math.max(1, r.width)) * 2 - 1;
     this.pointerNdc.y = -((clientY - r.top) / Math.max(1, r.height)) * 2 + 1;
     this.raycaster.setFromCamera(this.pointerNdc, this.cameraRig.camera);
+  }
+
+  private raycastPad(clientX: number, clientY: number): PadVisual | null {
+    this.updateRayFromClient(clientX, clientY);
     const hits = this.raycaster.intersectObjects(this.padHitboxes, false);
     if (hits.length === 0) return null;
     const padId = hits[0].object.userData.padId as string | undefined;
     return padId ? this.padById.get(padId) ?? null : null;
   }
 
+  private raycastGround(clientX: number, clientY: number): { x: number; z: number } | null {
+    this.updateRayFromClient(clientX, clientY);
+    if (!this.raycaster.ray.intersectPlane(this.groundPlane, _groundHit)) return null;
+    const x = Math.max(-34, Math.min(34, _groundHit.x));
+    const z = Math.max(-26, Math.min(26, _groundHit.z));
+    return { x, z };
+  }
+
   private onPointerMove = (e: PointerEvent): void => {
-    if (this.phase !== 'playing') return;
+    if (this.phase !== 'playing' && this.phase !== 'paused') return;
     const now = performance.now();
-    if (now - this.lastHoverRaycast < 40) return;
+    if (now - this.lastHoverRaycast < 32) return;
     this.lastHoverRaycast = now;
+
+    const armed = this.getArmedSkillDef();
+    if (armed?.targetMode === 'ground') {
+      const hit = this.raycastGround(e.clientX, e.clientY);
+      if (hit) {
+        this.groundCursor = hit;
+      }
+      this.hoveredPadId = null;
+      this.renderer.domElement.style.cursor = 'crosshair';
+      this.syncOverlay();
+      return;
+    }
 
     const pad = this.raycastPad(e.clientX, e.clientY);
     const nextId = pad ? pad.padId : null;
@@ -432,15 +582,33 @@ export class TowerDefenseEngine {
   };
 
   private onPointerUp = (e: PointerEvent): void => {
-    if (this.phase !== 'playing' || e.button !== 0) return;
+    if ((this.phase !== 'playing' && this.phase !== 'paused') || e.button !== 0) return;
     if (Math.hypot(e.clientX - this.pointerDownPos.x, e.clientY - this.pointerDownPos.y) > 7) return;
 
+    const armed = this.getArmedSkillDef();
+
+    // 1. Ground-targeted tactical support skill
+    if (armed?.targetMode === 'ground' && this.armedSkillId) {
+      const hit = this.raycastGround(e.clientX, e.clientY);
+      if (hit) {
+        const used = this.sim.useSkill(this.armedSkillId, { x: hit.x, z: hit.z });
+        if (used) {
+          this.armedSkillId = null;
+          this.groundCursor = null;
+          this.renderer.domElement.style.cursor = 'grab';
+          this.syncOverlay();
+          this.emitHud(true);
+        }
+      }
+      return;
+    }
+
     const pad = this.raycastPad(e.clientX, e.clientY);
+
+    // 2. Open/close Contextual World-Space Radial Menu on clicked pad
     if (!pad) {
-      if (this.selectedTowerId) {
-        this.selectedTowerId = null;
-        this.syncOverlay();
-        this.emitHud(true);
+      if (this.radialPadId || this.selectedTowerId) {
+        this.closeRadial();
       }
       return;
     }
@@ -448,12 +616,24 @@ export class TowerDefenseEngine {
     const existingTowerId = this.sim.padToTowerId.get(pad.padId);
     if (existingTowerId) {
       this.selectedTowerId = existingTowerId;
+      this.radialPadId = pad.padId;
+      this.radialPreviewType = null;
       this.syncOverlay();
       this.emitHud(true);
+      this.emitWorldOverlay(true);
       return;
     }
 
-    this.buildTowerOnPad(pad.padId, this.selectedBuildType);
+    if (this.radialPadId === pad.padId) {
+      this.closeRadial();
+      return;
+    }
+    this.selectedTowerId = null;
+    this.radialPadId = pad.padId;
+    this.radialPreviewType = null;
+    this.syncOverlay();
+    this.emitHud(true);
+    this.emitWorldOverlay(true);
   };
 
   public handleResize(): void {
@@ -468,14 +648,16 @@ export class TowerDefenseEngine {
     };
     this.cameraRig.resize(width, height);
     this.renderer.setSize(width, height, false);
+    this.overlayDirty = true;
   }
 
   private setPhase(phase: GamePhase): void {
     this.phase = phase;
     document.body.dataset.state =
       phase === 'victory' || phase === 'defeat' ? 'gameover' : phase;
-    this.cameraRig.setEnabled(phase === 'playing');
+    this.cameraRig.setEnabled(phase === 'playing' || phase === 'paused');
     this.hudDirty = true;
+    this.overlayDirty = true;
   }
 
   private showAnnouncement(text: string, duration = 2.4): void {
@@ -494,6 +676,11 @@ export class TowerDefenseEngine {
       selectedBuildType: this.selectedBuildType,
       selectedTower,
       hoveredPadId: this.hoveredPadId,
+      radialPadId: this.radialPadId,
+      radialPreviewType: this.radialPreviewType,
+      armedSkill: this.getArmedSkillDef(),
+      groundCursor: this.groundCursor,
+      upgrades: this.sim.upgrades,
       padToTowerId: this.sim.padToTowerId,
       pads: this.world.pads,
       padById: this.padById,
@@ -510,91 +697,188 @@ export class TowerDefenseEngine {
     this.selectedBuildType = 'vulcan';
     this.selectedTowerId = null;
     this.hoveredPadId = null;
-    this.outcomeDelayTimer = 0;
+    this.radialPadId = null;
+    this.radialPreviewType = null;
+    this.armedSkillId = null;
+    this.groundCursor = null;
+    this.activePopups.length = 0;
     this.hitstopTimer = 0;
-    this.showAnnouncement('砲塔を配置し、ウェーブ出撃に備えよ', 3.4);
+    this.outcomeDelayTimer = 0;
 
     this.cameraRig.resetToTactical();
     this.setPhase('playing');
+    this.showAnnouncement('パッドをクリックして砲塔を配備し、敵部隊を迎え撃て', 3.4);
     this.syncOverlay();
     this.emitHud(true);
+    this.emitWorldOverlay(true);
   }
 
   public returnToTitle(): void {
     this.clearVisualEntities();
     this.sim.reset();
+    this.keysHeld.clear();
     this.selectedTowerId = null;
     this.hoveredPadId = null;
+    this.radialPadId = null;
+    this.radialPreviewType = null;
+    this.armedSkillId = null;
+    this.groundCursor = null;
+    this.activePopups.length = 0;
     this.setPhase('title');
     this.syncOverlay();
     this.emitHud(true);
+    this.emitWorldOverlay(true);
   }
 
   public togglePause(): void {
     if (this.phase === 'playing') {
-      this.keysHeld.clear();
       this.setPhase('paused');
+      this.syncOverlay();
       this.emitHud(true);
     } else if (this.phase === 'paused') {
-      this.keysHeld.clear();
       this.setPhase('playing');
       this.lastFrameMs = performance.now();
+      this.syncOverlay();
       this.emitHud(true);
     }
   }
 
-  public selectBuildType(type: TowerType): void {
+  public selectSkill(skillId: TacticalSkillId): boolean {
+    if (this.phase !== 'playing' && this.phase !== 'paused') return false;
     this.audio.unlock();
-    this.selectedBuildType = type;
+
+    if (this.armedSkillId === skillId) {
+      this.cancelSkill();
+      return false;
+    }
+
+    const def = TACTICAL_SKILLS[skillId];
+    const st = this.sim.getSkillState(skillId);
+    if (!def || !st) return false;
+
+    if (st.cooldownRemaining > 0.05) {
+      this.showAnnouncement(`${def.name} 準備中（あと ${Math.ceil(st.cooldownRemaining)}秒）`, 1.4);
+      return false;
+    }
+
+    if (def.targetMode === 'instant') {
+      const ok = this.sim.useSkill(skillId);
+      if (ok) {
+        this.armedSkillId = null;
+        this.emitHud(true);
+      }
+      return ok;
+    }
+
+    this.armedSkillId = skillId;
+    this.radialPadId = null;
+    this.radialPreviewType = null;
     this.selectedTowerId = null;
+    this.groundCursor = { x: 0, z: 0 };
+    this.renderer.domElement.style.cursor = 'crosshair';
+    this.syncOverlay();
+    this.emitHud(true);
+    this.emitWorldOverlay(true);
+    return true;
+  }
+
+  public cancelSkill(): void {
+    if (!this.armedSkillId) return;
+    this.armedSkillId = null;
+    this.groundCursor = null;
+    this.renderer.domElement.style.cursor = 'grab';
     this.syncOverlay();
     this.emitHud(true);
   }
 
-  public deselectTower(): void {
+  public previewRadialTower(type: TowerType | null): void {
+    if (this.radialPreviewType === type) return;
+    this.radialPreviewType = type;
+    if (type) this.selectedBuildType = type;
+    this.syncOverlay();
+  }
+
+  public closeRadial(): void {
+    this.radialPadId = null;
+    this.radialPreviewType = null;
     this.selectedTowerId = null;
     this.syncOverlay();
     this.emitHud(true);
+    this.emitWorldOverlay(true);
+  }
+
+  public buildFromRadial(padId: string, type: TowerType): boolean {
+    if (this.phase !== 'playing' && this.phase !== 'paused') return false;
+    const padVis = this.padById.get(padId);
+    if (!padVis) return false;
+    const built = this.sim.buildTower(padId, type, padVis.worldPos.y);
+    if (built) {
+      this.selectedBuildType = type;
+      this.emitHud(true);
+      return true;
+    }
+    this.emitHud(true);
+    return false;
+  }
+
+  public pickUpgrade(upgradeId: UpgradeId): boolean {
+    if (this.phase !== 'draft') return false;
+    const ok = this.sim.pickUpgrade(upgradeId);
+    if (ok) this.emitHud(true);
+    return ok;
+  }
+
+  public rerollDraft(): boolean {
+    if (this.phase !== 'draft') return false;
+    const ok = this.sim.rerollDraft();
+    if (ok) {
+      this.audio.playBuild();
+      this.emitHud(true);
+    }
+    return ok;
+  }
+
+  public skipDraft(): boolean {
+    if (this.phase !== 'draft') return false;
+    const ok = this.sim.skipDraft();
+    if (ok) this.emitHud(true);
+    return ok;
   }
 
   public toggleSpeed(): void {
-    this.speedMultiplier = this.speedMultiplier === 1 ? 2 : 1;
+    this.speedMultiplier = this.speedMultiplier === 1 ? 2 : this.speedMultiplier === 2 ? 3 : 1;
+    this.hudDirty = true;
     this.emitHud(true);
   }
 
   public toggleMute(): void {
-    this.audio.unlock();
     this.audio.setMuted(!this.audio.isMuted());
+    this.hudDirty = true;
     this.emitHud(true);
   }
 
   public cycleCameraPreset(): void {
     this.cameraRig.cyclePreset();
+    this.hudDirty = true;
     this.emitHud(true);
   }
 
-  public buildTowerOnPad(padId: string, type: TowerType): boolean {
-    if (this.phase !== 'playing') return false;
-    const padVis = this.padById.get(padId);
-    if (!padVis) return false;
-    const built = this.sim.buildTower(padId, type, padVis.worldPos.y);
-    if (!built) {
-      this.emitHud(true);
-      return false;
-    }
+  public resetCameraView(): void {
+    this.cameraRig.smoothResetToTactical();
+    this.showAnnouncement('標準戦術カメラへ復帰', 1.4);
+    this.hudDirty = true;
     this.emitHud(true);
-    return true;
   }
 
   public upgradeSelectedTower(): boolean {
-    if (this.phase !== 'playing' || !this.selectedTowerId) return false;
+    if ((this.phase !== 'playing' && this.phase !== 'paused') || !this.selectedTowerId) return false;
     const upgraded = this.sim.upgradeTower(this.selectedTowerId);
     this.emitHud(true);
     return upgraded !== null;
   }
 
   public sellSelectedTower(): boolean {
-    if (this.phase !== 'playing' || !this.selectedTowerId) return false;
+    if ((this.phase !== 'playing' && this.phase !== 'paused') || !this.selectedTowerId) return false;
     const refund = this.sim.sellTower(this.selectedTowerId);
     this.emitHud(true);
     return refund !== null;
@@ -604,25 +888,28 @@ export class TowerDefenseEngine {
     if (!this.selectedTowerId) return;
     if (this.sim.setTowerPriority(this.selectedTowerId, priority)) {
       this.emitHud(true);
+      this.emitWorldOverlay(true);
     }
   }
 
   public callNextWave(): boolean {
     if (this.phase !== 'playing') return false;
     this.audio.unlock();
+    this.radialPadId = null;
+    this.radialPreviewType = null;
     const ok = this.sim.callNextWave();
-    if (ok) this.emitHud(true);
+    if (ok) {
+      this.syncOverlay();
+      this.emitHud(true);
+      this.emitWorldOverlay(true);
+    }
     return ok;
   }
 
-  /**
-   * Synchronizes Three.js entity transforms once per rendered frame (never per physics substep).
-   */
   private syncEntitiesToScene(renderDt: number): void {
     const simTime = this.sim.elapsedSeconds;
-
-    // 1. Enemy rigs (transform, wheels, KO tumble, dirty-tracked emissive flash)
     const enemies = this.sim.enemies;
+
     for (let i = 0; i < enemies.length; i++) {
       const e: EnemyUnit = enemies[i];
       const rig = this.enemyRigs.get(e.id);
@@ -662,7 +949,6 @@ export class TowerDefenseEngine {
       this.enemyPool.setFlashState(rig, flashState);
     }
 
-    // 2. Turret rigs (yaw, recoil slide, vulcan spin, cryo crystal rotation, muzzle flash)
     for (const tower of this.sim.towers.values()) {
       const rig = this.towerRigs.get(tower.id);
       if (!rig) continue;
@@ -680,17 +966,23 @@ export class TowerDefenseEngine {
       }
     }
 
-    // 3. Instanced projectiles (bullets & artillery shells -> 2 draw calls)
     this.vfx.syncProjectiles(this.sim.projectiles);
   }
 
   private stepVisuals(rawDt: number): void {
-    const paused = this.phase === 'paused';
+    const paused = this.phase === 'paused' || this.phase === 'draft';
     if (!paused) {
       this.visualTime += rawDt;
       this.world.radarDish.rotation.y += rawDt * 1.15;
       const shieldMat = this.world.citadelShield.material as THREE.MeshPhysicalMaterial;
       shieldMat.opacity = 0.2 + Math.sin(this.visualTime * 2.5) * 0.05;
+    }
+
+    for (let i = this.activePopups.length - 1; i >= 0; i--) {
+      this.activePopups[i].elapsed += rawDt;
+      if (this.activePopups[i].elapsed >= this.activePopups[i].duration) {
+        this.activePopups.splice(i, 1);
+      }
     }
 
     if (this.announcementTimer > 0) {
@@ -701,58 +993,138 @@ export class TowerDefenseEngine {
       }
     }
 
+    this.vfx.updateRouteGuide(this.sim.roadPath, this.visualTime, this.sim.waveActive);
+    this.vfx.syncBurnZones(this.sim.burnZones, this.visualTime);
     this.vfx.update(rawDt, this.visualTime, paused);
     this.cameraRig.update(rawDt, this.phase, this.keysHeld);
   }
 
-  private emitMarkers(): void {
-    const enemies = this.sim.enemies;
-    if (this.phase !== 'playing' || enemies.length === 0) {
-      if (this.prevHadMarkers) {
-        this.prevHadMarkers = false;
-        this.callbacks.onMarkersUpdate([]);
+  private projectPoint(x: number, y: number, z: number): { sx: number; sy: number; inFront: boolean } {
+    _vec3Proj.set(x, y, z).project(this.cameraRig.camera);
+    const inFront = _vec3Proj.z >= -1 && _vec3Proj.z <= 1;
+    const sx = (_vec3Proj.x * 0.5 + 0.5) * this.canvasRect.width;
+    const sy = (-_vec3Proj.y * 0.5 + 0.5) * this.canvasRect.height;
+    return { sx, sy, inFront };
+  }
+
+  private emitWorldOverlay(force = false): void {
+    const activeUi = this.phase === 'playing' || this.phase === 'paused';
+    if (!activeUi) {
+      if (force || this.overlayDirty) {
+        this.overlayDirty = false;
+        this.callbacks.onOverlayUpdate({
+          markers: [],
+          popups: [],
+          spawnGate: { visible: false, screenX: 0, screenY: 0 },
+          radial: null,
+        });
       }
       return;
     }
 
-    const markers: EnemyScreenMarker[] = [];
     const w = this.canvasRect.width;
     const h = this.canvasRect.height;
 
+    // 1. Always show crisp slim HP + archetype tags for ALL living enemies so none blend into terrain
+    const markers: EnemyScreenMarker[] = [];
+    const enemies = this.sim.enemies;
     for (let i = 0; i < enemies.length; i++) {
       const e = enemies[i];
       if (!e.alive || e.koTimer > 0) continue;
-      if (e.hp >= e.maxHp && e.shield <= 0 && e.type !== 'tank' && e.type !== 'aegis') continue;
-
-      _vec3Proj.set(e.x, e.type === 'tank' ? 2.55 : 2.05, e.z);
-      _vec3Proj.project(this.cameraRig.camera);
-      if (_vec3Proj.z < -1 || _vec3Proj.z > 1) continue;
-
-      const sx = (_vec3Proj.x * 0.5 + 0.5) * w;
-      const sy = (-_vec3Proj.y * 0.5 + 0.5) * h;
-      if (sx < -40 || sx > w + 40 || sy < -40 || sy > h + 40) continue;
-
+      const p = this.projectPoint(e.x, e.type === 'tank' ? 2.55 : 2.05, e.z);
+      if (!p.inFront || p.sx < -40 || p.sx > w + 40 || p.sy < -40 || p.sy > h + 40) continue;
       markers.push({
         id: e.id,
-        screenX: Math.round(sx),
-        screenY: Math.round(sy),
+        type: e.type,
+        screenX: Math.round(p.sx),
+        screenY: Math.round(p.sy),
         hpRatio: Math.max(0, Math.min(1, e.hp / e.maxHp)),
         shieldRatio: e.maxShield > 0 ? Math.max(0, Math.min(1, e.shield / e.maxShield)) : 0,
         isBoss: e.type === 'tank',
         slowed: e.slowTimer > 0,
+        burning: e.burnTimer > 0,
       });
     }
 
-    if (markers.length > 0 || this.prevHadMarkers) {
-      this.prevHadMarkers = markers.length > 0;
-      this.callbacks.onMarkersUpdate(markers);
+    // 2. Floating damage & credit popups
+    const popups: FloatingPopup[] = [];
+    for (let i = 0; i < this.activePopups.length; i++) {
+      const ap = this.activePopups[i];
+      const age = Math.min(1, ap.elapsed / ap.duration);
+      const liftY = ap.worldY + age * 1.9;
+      const p = this.projectPoint(ap.worldX, liftY, ap.worldZ);
+      if (!p.inFront || p.sx < -30 || p.sx > w + 30 || p.sy < -30 || p.sy > h + 30) continue;
+      popups.push({
+        id: ap.id,
+        text: ap.text,
+        kind: ap.kind,
+        screenX: Math.round(p.sx),
+        screenY: Math.round(p.sy),
+        age,
+      });
     }
+
+    // 3. Diegetic NW Spawn-Gate Wave Trigger anchor
+    const canShowGate =
+      !this.sim.waveActive && !this.sim.draft && this.sim.currentWave < WAVES.length;
+    let spawnGate = { visible: false, screenX: 0, screenY: 0 };
+    if (canShowGate) {
+      const gp = this.projectPoint(SPAWN_GATE_WORLD.x, SPAWN_GATE_WORLD.y, SPAWN_GATE_WORLD.z);
+      if (gp.inFront) {
+        spawnGate = {
+          visible: true,
+          screenX: Math.round(Math.max(120, Math.min(w - 120, gp.sx))),
+          screenY: Math.round(Math.max(96, Math.min(h - 130, gp.sy))),
+        };
+      }
+    }
+
+    // 4. Contextual World-Space Radial Menu anchor (viewport-clamped so never clipped by HUD/edges)
+    let radial: RadialAnchorState | null = null;
+    if (this.radialPadId && !this.armedSkillId) {
+      const padVis = this.padById.get(this.radialPadId);
+      if (padVis) {
+        const rp = this.projectPoint(
+          padVis.worldPos.x,
+          padVis.worldPos.y + 1.0,
+          padVis.worldPos.z
+        );
+        if (rp.inFront) {
+          const towerId = this.sim.padToTowerId.get(this.radialPadId);
+          radial = {
+            kind: towerId ? 'tower' : 'emptyPad',
+            padId: this.radialPadId,
+            towerId,
+            screenX: Math.round(Math.max(152, Math.min(w - 152, rp.sx))),
+            screenY: Math.round(Math.max(158, Math.min(h - 172, rp.sy))),
+          };
+        }
+      }
+    }
+
+    this.overlayDirty = false;
+    this.callbacks.onOverlayUpdate({
+      markers,
+      popups,
+      spawnGate,
+      radial,
+    });
+  }
+
+  private isTacticalSlowMoActive(): boolean {
+    return this.phase === 'playing' && this.sim.waveActive && this.armedSkillId !== null;
   }
 
   private emitHud(force = false): void {
     const now = performance.now();
-    const countdownTicking = !this.sim.waveActive && this.sim.nextWaveCountdown > 0;
-    if (!force && !this.hudDirty && !(countdownTicking && now - this.lastHudEmitMs >= 250)) {
+    const hasTickingTimers =
+      (!this.sim.waveActive && this.sim.nextWaveCountdown > 0) ||
+      this.sim.overdriveTimer > 0 ||
+      this.sim.breachFlashTimer > 0 ||
+      this.sim.orbitalCooldown > 0 ||
+      this.sim.skills.some((s) => s.cooldownRemaining > 0);
+
+    if (!force && !this.hudDirty && !(hasTickingTimers && now - this.lastHudEmitMs >= 200)) {
       return;
     }
     this.hudDirty = false;
@@ -766,7 +1138,7 @@ export class TowerDefenseEngine {
       phase: this.phase,
       credits: Math.round(this.sim.credits),
       baseHp: Math.round(this.sim.baseHp),
-      maxBaseHp: MAX_BASE_HP,
+      maxBaseHp: this.sim.maxBaseHp,
       score: Math.round(this.sim.score),
       bestScore: Math.max(this.bestScore, Math.round(this.sim.score)),
       wave: this.sim.currentWave,
@@ -778,13 +1150,33 @@ export class TowerDefenseEngine {
       damageTaken: this.sim.damageTaken,
       elapsedSeconds: Math.round(this.sim.elapsedSeconds),
       speedMultiplier: this.speedMultiplier,
+      tacticalSlowMo: this.isTacticalSlowMoActive(),
       selectedBuildType: this.selectedBuildType,
       selectedTower: selected ? { ...selected } : null,
       hoveredPadId: this.hoveredPadId,
+      radialOpen: this.radialPadId !== null,
       cameraPreset: this.cameraRig.preset,
       muted: this.audio.isMuted(),
       announcement: this.announcement,
       waveTitle: this.sim.waveTitle,
+      breachFlashTimer: this.sim.breachFlashTimer,
+      commanderLevel: this.sim.commanderLevel,
+      xp: this.sim.xp,
+      xpToNext: this.sim.xpToNext,
+      overdriveTimer: this.sim.overdriveTimer,
+      orbitalCooldown: this.sim.orbitalCooldown,
+      orbitalMaxCooldown: this.sim.orbitalMaxCooldown,
+      skills: this.sim.skills.map((s) => ({ ...s })),
+      armedSkillId: this.armedSkillId,
+      upgrades: { ...this.sim.upgrades },
+      freeRerollsRemaining: this.sim.freeRerollsRemaining,
+      draft: this.sim.draft
+        ? {
+            ...this.sim.draft,
+            choices: this.sim.draft.choices.slice(),
+          }
+        : null,
+      mvpTower: this.sim.getMvpTower(),
     });
   }
 
@@ -837,27 +1229,29 @@ export class TowerDefenseEngine {
           this.setPhase(outcome);
           this.sim.pendingOutcome = null;
           this.emitHud(true);
+          this.emitWorldOverlay(true);
         }
       } else if (this.hitstopTimer > 0) {
         this.hitstopTimer = Math.max(0, this.hitstopTimer - Math.min(0.05, frameElapsed));
       } else {
-        let remaining = frameElapsed * this.speedMultiplier;
+        const timeScale = this.isTacticalSlowMoActive() ? 0.2 : this.speedMultiplier;
+        let remaining = frameElapsed * timeScale;
         while (remaining > 0.0001) {
           const step = Math.min(0.04, remaining);
           this.sim.step(step);
           remaining -= step;
-          if (this.sim.pendingOutcome) break;
+          if (this.sim.pendingOutcome || this.sim.draft) break;
         }
-        this.syncEntitiesToScene(Math.min(0.05, frameElapsed) * this.speedMultiplier);
+        this.syncEntitiesToScene(Math.min(0.05, frameElapsed) * timeScale);
       }
     }
 
     this.stepVisuals(Math.min(0.05, frameElapsed));
     this.renderer.render(this.scene, this.cameraRig.camera);
 
-    if (now - this.lastMarkerEmitMs >= 50) {
-      this.lastMarkerEmitMs = now;
-      this.emitMarkers();
+    if (now - this.lastOverlayEmitMs >= 50) {
+      this.lastOverlayEmitMs = now;
+      this.emitWorldOverlay(false);
     }
     this.emitHud(false);
 
@@ -875,35 +1269,29 @@ export class TowerDefenseEngine {
     }
     this.enemyRigs.clear();
     this.vfx.clearCombat();
-
-    if (this.prevHadMarkers) {
-      this.prevHadMarkers = false;
-      this.callbacks.onMarkersUpdate([]);
-    }
   }
 
   public dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
-    cancelAnimationFrame(this.frameId);
-    clearTimeout(this.frameId);
+    if (this.isSoftwareGl) {
+      clearTimeout(this.frameId);
+    } else {
+      cancelAnimationFrame(this.frameId);
+    }
     this.resizeObserver.disconnect();
     this.unbindEvents();
     this.clearVisualEntities();
-
     this.enemyPool.dispose();
     this.placement.dispose();
     this.vfx.dispose();
     this.world.dispose();
-    this.geoCache.dispose();
-    this.materials.dispose();
     this.cameraRig.dispose();
-    this.audio.dispose();
-
-    this.scene.remove(this.sky);
+    this.materials.dispose();
+    this.geoCache.dispose();
     this.sky.geometry.dispose();
     (this.sky.material as THREE.Material).dispose();
     this.pmremTarget.dispose();
-
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {
       this.container.removeChild(this.renderer.domElement);

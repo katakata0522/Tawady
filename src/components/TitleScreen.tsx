@@ -22,7 +22,7 @@ export function TitleScreen({ bestScore, onStart }: TitleScreenProps) {
             <BastionEmblemSvg className="w-16 h-16 shrink-0 drop-shadow-[0_6px_18px_rgba(0,0,0,0.65)]" />
             <div>
               <div className="font-display text-xs sm:text-sm tracking-[0.26em] font-bold text-[#e5a93c]">
-                IRON BASTION
+                IRON BASTION · ROGUELITE 3D TD
               </div>
               <h1
                 className="text-4xl sm:text-5xl font-black tracking-tight text-white leading-tight drop-shadow-[0_3px_14px_rgba(0,0,0,0.65)]"
@@ -36,7 +36,7 @@ export function TitleScreen({ bestScore, onStart }: TitleScreenProps) {
           <div className="w-20 h-[2px] bg-[#d6a447]/80 mb-4" aria-hidden="true" />
 
           <p className="text-sm sm:text-base text-[#d5dee7] leading-relaxed mb-7 max-w-sm drop-shadow-[0_1px_6px_rgba(0,0,0,0.75)]">
-            渓谷の要衝に4種の防衛砲塔を配備し、10波にわたる敵機甲部隊の進撃から司令部を守り抜け。
+            砲塔配備とレベルアップ3択強化・戦術支援を組み合わせ、10波の敵機甲部隊から渓谷司令部を守り抜け。
           </p>
 
           <div className="flex flex-wrap items-center gap-5">
@@ -61,7 +61,7 @@ export function TitleScreen({ bestScore, onStart }: TitleScreenProps) {
 
       {/* Single flat borderless inline control hint at bottom safe margin */}
       <div className="px-6 sm:px-12 pb-5 text-xs text-[#cbd5e1]/85 tracking-wide">
-        クリック 砲塔建設・選択 · ドラッグ 視点回転 · WASD カメラ移動 · 1–4 砲塔切替 · Space ウェーブ出撃 · P 一時停止
+        パッドをクリック 砲塔配備・強化 · 1–3 戦術支援 · Space ウェーブ出撃 · P 戦術ポーズ · R 視点リセット · F 1x/2x/3x
       </div>
     </div>
   );

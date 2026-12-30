@@ -1,12 +1,34 @@
-export type GamePhase = 'title' | 'playing' | 'paused' | 'victory' | 'defeat';
-
 export type TowerType = 'vulcan' | 'howitzer' | 'railgun' | 'cryo';
 
 export type EnemyType = 'buggy' | 'apc' | 'tank' | 'aegis';
 
 export type TargetPriority = 'first' | 'strongest' | 'closest';
 
+export type GamePhase = 'title' | 'playing' | 'paused' | 'draft' | 'victory' | 'defeat';
+
 export type CameraPreset = 'tactical' | 'low' | 'overhead';
+
+export type TacticalSkillId = 'airstrike' | 'emp' | 'overdrive';
+
+export type SkillTargetMode = 'ground' | 'instant';
+
+export type UpgradeRarity = 'common' | 'rare' | 'epic';
+
+export type UpgradeCategory = 'firepower' | 'synergy' | 'support' | 'auto';
+
+export type UpgradeId =
+  | 'tungsten_rounds'
+  | 'autoloader'
+  | 'long_range_optics'
+  | 'incendiary_cluster'
+  | 'cryo_core'
+  | 'war_spoils'
+  | 'emp_capacitor'
+  | 'citadel_nanobots'
+  | 'railgun_overcharge'
+  | 'vulcan_barrage'
+  | 'command_uplink'
+  | 'orbital_protocol';
 
 export interface Vec2 {
   x: number;
@@ -18,10 +40,10 @@ export interface TowerLevelStats {
   range: number;
   fireRate: number; // shots per second
   splashRadius: number;
-  slowFactor: number; // 0 to 0.7 (fraction speed reduction)
-  slowDuration: number; // seconds
-  armorPierce: number; // 0 to 1 (1 ignores armor completely)
-  upgradeCost: number; // cost to reach next level (0 at max)
+  slowFactor: number; // 0..0.75
+  slowDuration: number;
+  armorPierce: number; // 0..1
+  upgradeCost: number; // 0 at max level
 }
 
 export interface TowerBlueprint {
@@ -40,13 +62,28 @@ export interface EnemyBlueprint {
   name: string;
   maxHp: number;
   maxShield: number;
-  speed: number; // world meters/sec
-  armor: number; // flat damage reduction before pierce
+  speed: number;
+  armor: number;
   bounty: number;
   scoreValue: number;
   baseDamage: number;
   radius: number;
   behavior: 'evasive' | 'steady' | 'armored' | 'support';
+}
+
+export interface WaveGroupDef {
+  type: EnemyType;
+  count: number;
+  interval: number;
+  delayBefore: number;
+  hpMultiplier: number;
+}
+
+export interface WaveDefinition {
+  waveNumber: number;
+  title: string;
+  clearBonus: number;
+  groups: WaveGroupDef[];
 }
 
 export interface BuildPadDef {
@@ -74,6 +111,8 @@ export interface PlacedTower {
   spinAngle: number;
   muzzleFlashTimer: number;
   kills: number;
+  totalDamage: number;
+  shotCounter: number;
 }
 
 export interface EnemyUnit {
@@ -89,9 +128,9 @@ export interface EnemyUnit {
   scoreValue: number;
   baseDamage: number;
   radius: number;
-  behavior: EnemyBlueprint['behavior'];
-  pathDist: number; // distance traveled along spline
-  lateralOffset: number; // dynamic weave offset
+  behavior: 'evasive' | 'steady' | 'armored' | 'support';
+  pathDist: number;
+  lateralOffset: number;
   weavePhase: number;
   x: number;
   y: number;
@@ -99,28 +138,130 @@ export interface EnemyUnit {
   heading: number;
   slowTimer: number;
   slowFactor: number;
+  burnTimer: number;
+  burnDps: number;
   hitFlashTimer: number;
   shieldPulseTimer: number;
-  koTimer: number; // > 0 when dying/toppling before removal
+  koTimer: number;
   koDuration: number;
   alive: boolean;
   reachedBase: boolean;
   rewarded: boolean;
 }
 
-export interface WaveSpawnGroup {
-  type: EnemyType;
-  count: number;
-  interval: number;
-  delayBefore: number;
-  hpMultiplier: number;
+export interface TacticalSkillDefinition {
+  id: TacticalSkillId;
+  name: string;
+  hotkey: string;
+  targetMode: SkillTargetMode;
+  baseCooldown: number;
+  aoeRadius?: number;
+  summary: string;
+  accentHex: string;
 }
 
-export interface WaveDefinition {
+export interface TacticalSkillState {
+  id: TacticalSkillId;
+  cooldownRemaining: number;
+  maxCooldown: number;
+}
+
+export interface UpgradeDefinition {
+  id: UpgradeId;
+  name: string;
+  englishName: string;
+  category: UpgradeCategory;
+  rarity: UpgradeRarity;
+  maxLevel: number;
+  accentHex: string;
+  tag: string;
+  summary: string;
+  levelText: (nextLevel: number) => string;
+}
+
+export type UpgradeLevels = Partial<Record<UpgradeId, number>>;
+
+export interface UpgradeChoiceOffer {
+  id: UpgradeId;
+  currentLevel: number;
+  nextLevel: number;
+}
+
+export interface DraftState {
+  source: 'levelup' | 'wave';
+  commanderLevel: number;
   waveNumber: number;
-  title: string;
-  groups: WaveSpawnGroup[];
-  clearBonus: number;
+  choices: UpgradeChoiceOffer[];
+  rerollsUsed: number;
+}
+
+export interface BurnZone {
+  id: string;
+  x: number;
+  z: number;
+  radius: number;
+  dps: number;
+  remaining: number;
+  maxDuration: number;
+}
+
+export interface EnemyScreenMarker {
+  id: string;
+  type: EnemyType;
+  screenX: number;
+  screenY: number;
+  hpRatio: number;
+  shieldRatio: number;
+  isBoss: boolean;
+  slowed: boolean;
+  burning: boolean;
+}
+
+export type PopupKind =
+  | 'mitigated'
+  | 'normal'
+  | 'pierce'
+  | 'blast'
+  | 'cryo'
+  | 'burn'
+  | 'crit'
+  | 'credit';
+
+export interface FloatingPopup {
+  id: number;
+  text: string;
+  kind: PopupKind;
+  screenX: number;
+  screenY: number;
+  age: number; // 0..1 normalized
+}
+
+export interface RadialAnchorState {
+  kind: 'emptyPad' | 'tower';
+  padId: string;
+  towerId?: string;
+  screenX: number;
+  screenY: number;
+}
+
+export interface SpawnGateAnchor {
+  visible: boolean;
+  screenX: number;
+  screenY: number;
+}
+
+export interface WorldOverlayState {
+  markers: EnemyScreenMarker[];
+  popups: FloatingPopup[];
+  spawnGate: SpawnGateAnchor;
+  radial: RadialAnchorState | null;
+}
+
+export interface MvpTowerSummary {
+  type: TowerType;
+  level: 1 | 2 | 3;
+  kills: number;
+  totalDamage: number;
 }
 
 export interface HudSnapshot {
@@ -138,22 +279,28 @@ export interface HudSnapshot {
   kills: number;
   damageTaken: number;
   elapsedSeconds: number;
-  speedMultiplier: 1 | 2;
+  speedMultiplier: 1 | 2 | 3;
+  tacticalSlowMo: boolean;
   selectedBuildType: TowerType;
   selectedTower: PlacedTower | null;
   hoveredPadId: string | null;
+  radialOpen: boolean;
   cameraPreset: CameraPreset;
   muted: boolean;
   announcement: string | null;
   waveTitle: string;
-}
-
-export interface EnemyScreenMarker {
-  id: string;
-  screenX: number;
-  screenY: number;
-  hpRatio: number;
-  shieldRatio: number;
-  isBoss: boolean;
-  slowed: boolean;
+  breachFlashTimer: number;
+  // Vampire Survivors-style roguelike progression & cooldown tactical skills
+  commanderLevel: number;
+  xp: number;
+  xpToNext: number;
+  overdriveTimer: number;
+  orbitalCooldown: number;
+  orbitalMaxCooldown: number;
+  skills: TacticalSkillState[];
+  armedSkillId: TacticalSkillId | null;
+  upgrades: UpgradeLevels;
+  freeRerollsRemaining: number;
+  draft: DraftState | null;
+  mvpTower: MvpTowerSummary | null;
 }

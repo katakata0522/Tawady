@@ -9,16 +9,16 @@ interface CameraGoal {
 
 const CAMERA_PRESETS: Record<CameraPreset, CameraGoal> = {
   tactical: {
-    pos: new THREE.Vector3(2, 41, 50),
-    target: new THREE.Vector3(1.5, 0, 1.5),
+    pos: new THREE.Vector3(1.5, 44.5, 53.5),
+    target: new THREE.Vector3(1.2, 0, 2.6),
   },
   low: {
     pos: new THREE.Vector3(-22, 17, 34),
     target: new THREE.Vector3(5, 1.8, 3),
   },
   overhead: {
-    pos: new THREE.Vector3(1, 58, 16),
-    target: new THREE.Vector3(1, 0, 1),
+    pos: new THREE.Vector3(1, 60, 17),
+    target: new THREE.Vector3(1, 0, 1.5),
   },
 };
 
@@ -76,6 +76,14 @@ export class CameraRig {
     this.trauma = 0;
   }
 
+  public smoothResetToTactical(): void {
+    this.preset = 'tactical';
+    this.activeGoal = {
+      pos: CAMERA_PRESETS.tactical.pos.clone(),
+      target: CAMERA_PRESETS.tactical.target.clone(),
+    };
+  }
+
   public cyclePreset(): CameraPreset {
     const order: CameraPreset[] = ['tactical', 'low', 'overhead'];
     const idx = (order.indexOf(this.preset) + 1) % order.length;
@@ -110,7 +118,7 @@ export class CameraRig {
       return;
     }
 
-    if (phase !== 'playing') return;
+    if (phase !== 'playing' && phase !== 'paused') return;
 
     if (this.activeGoal) {
       const alpha = 1 - Math.exp(-6.5 * dt);

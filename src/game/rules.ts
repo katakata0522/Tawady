@@ -14,8 +14,10 @@ import {
   TargetPriority,
   TowerLevelStats,
   TowerType,
+  UpgradeLevels,
   Vec2,
 } from './types';
+import { getUpgradeLevel } from './upgrades';
 
 export interface PathSample {
   x: number;
@@ -133,6 +135,71 @@ export function getTowerStats(type: TowerType, level: 1 | 2 | 3): TowerLevelStat
   return TOWER_BLUEPRINTS[type].levels[level - 1];
 }
 
+/**
+ * Computes effective combat stats for a turret tier after applying stackable
+ * Vampire Survivors-style roguelike upgrades and active Overdrive buff.
+ */
+export function getEffectiveStatsForTier(
+  type: TowerType,
+  level: 1 | 2 | 3,
+  upgrades: UpgradeLevels = {},
+  overdriveActive = false
+): TowerLevelStats {
+  const base = getTowerStats(type, level);
+  const tungstenLv = getUpgradeLevel(upgrades, 'tungsten_rounds');
+  const autoloaderLv = getUpgradeLevel(upgrades, 'autoloader');
+  const opticsLv = getUpgradeLevel(upgrades, 'long_range_optics');
+  const incendiaryLv = getUpgradeLevel(upgrades, 'incendiary_cluster');
+  const cryoLv = getUpgradeLevel(upgrades, 'cryo_core');
+  const railgunLv = getUpgradeLevel(upgrades, 'railgun_overcharge');
+  const vulcanLv = getUpgradeLevel(upgrades, 'vulcan_barrage');
+
+  let dmgMult = 1 + tungstenLv * 0.12 + opticsLv * 0.05;
+  if (type === 'railgun' && railgunLv > 0) dmgMult += railgunLv * 0.28;
+  if (type === 'vulcan' && vulcanLv > 0) dmgMult += vulcanLv * 0.18;
+
+  const rateMult = (1 + autoloaderLv * 0.14) * (overdriveActive ? 2.0 : 1.0);
+  const armorPierce = Math.min(1, base.armorPierce + tungstenLv * 0.18);
+  const range = base.range + opticsLv * 1.4;
+  const splashRadius =
+    base.splashRadius > 0 && type === 'howitzer'
+      ? base.splashRadius + incendiaryLv * 0.6
+      : base.splashRadius;
+  const slowFactor =
+    base.slowFactor > 0 ? Math.min(0.75, base.slowFactor + cryoLv * 0.05) : base.slowFactor;
+  const slowDuration =
+    base.slowDuration > 0 ? base.slowDuration + cryoLv * 0.7 : base.slowDuration;
+
+  return {
+    damage: Math.round(base.damage * dmgMult),
+    range,
+    fireRate: base.fireRate * rateMult,
+    splashRadius,
+    slowFactor,
+    slowDuration,
+    armorPierce,
+    upgradeCost: base.upgradeCost,
+  };
+}
+
+export function getEffectiveTowerStats(
+  tower: PlacedTower,
+  upgrades: UpgradeLevels = {},
+  overdriveActive = false
+): TowerLevelStats {
+  return getEffectiveStatsForTier(tower.type, tower.level, upgrades, overdriveActive);
+}
+
+export function getNextLevelEffectiveTowerStats(
+  tower: PlacedTower,
+  upgrades: UpgradeLevels = {},
+  overdriveActive = false
+): TowerLevelStats | null {
+  if (tower.level >= 3) return null;
+  const nextLv = (tower.level + 1) as 2 | 3;
+  return getEffectiveStatsForTier(tower.type, nextLv, upgrades, overdriveActive);
+}
+
 export function getUpgradeCost(tower: PlacedTower): number | null {
   if (tower.level >= 3) return null;
   return getTowerStats(tower.type, tower.level).upgradeCost;
@@ -153,43 +220,53 @@ export function calculateEarlyCallBonus(remainingSeconds: number): number {
 }
 
 /**
- * Applies damage with flat armor mitigation, armor pierce, and regenerating energy shield absorption.
+ * Applies damage with flat armor mitigation, armor pierce, optional vulnerability multiplier
+ * (such as Cryo Shatter), and shield damage bonus (EMP Capacitor).
  */
 export function applyDamageToEnemy(
   enemy: EnemyUnit,
   rawDamage: number,
-  armorPierce: number
-): { dealtShield: number; dealtHp: number; killed: boolean } {
+  armorPierce: number,
+  damageMultiplier = 1,
+  shieldDamageMultiplier = 1
+): { dealtShield: number; dealtHp: number; totalDealt: number; mitigated: boolean; killed: boolean } {
   if (!enemy.alive || enemy.koTimer > 0) {
-    return { dealtShield: 0, dealtHp: 0, killed: false };
+    return { dealtShield: 0, dealtHp: 0, totalDealt: 0, mitigated: false, killed: false };
   }
 
-  let remaining = Math.max(1, rawDamage);
+  const scaledDamage = Math.max(1, rawDamage * damageMultiplier);
+  let remaining = scaledDamage;
   let dealtShield = 0;
   let dealtHp = 0;
+  let mitigated = false;
 
   if (enemy.shield > 0) {
-    const absorbed = Math.min(enemy.shield, remaining);
+    const shieldPoolDamage = remaining * Math.max(1, shieldDamageMultiplier);
+    const absorbed = Math.min(enemy.shield, shieldPoolDamage);
     enemy.shield = Math.max(0, enemy.shield - absorbed);
     dealtShield = absorbed;
-    remaining -= absorbed;
+    remaining = Math.max(0, remaining - absorbed / Math.max(1, shieldDamageMultiplier));
   }
 
   if (remaining > 0) {
     const effectiveArmor = enemy.armor * (1 - Math.max(0, Math.min(1, armorPierce)));
-    const mitigated = Math.max(rawDamage * 0.2, remaining - effectiveArmor);
-    const applied = Math.min(enemy.hp, mitigated);
+    const postArmor = Math.max(scaledDamage * 0.2, remaining - effectiveArmor);
+    if (effectiveArmor > 0 && postArmor < remaining * 0.65) {
+      mitigated = true;
+    }
+    const applied = Math.min(enemy.hp, postArmor);
     enemy.hp = Math.max(0, enemy.hp - applied);
     dealtHp = applied;
   }
 
   enemy.hitFlashTimer = 0.08;
 
+  const totalDealt = dealtShield + dealtHp;
   if (enemy.hp <= 0) {
     enemy.koTimer = enemy.koDuration;
-    return { dealtShield, dealtHp, killed: true };
+    return { dealtShield, dealtHp, totalDealt, mitigated, killed: true };
   }
-  return { dealtShield, dealtHp, killed: false };
+  return { dealtShield, dealtHp, totalDealt, mitigated, killed: false };
 }
 
 export function applySlowToEnemy(
@@ -207,7 +284,7 @@ export function applySlowToEnemy(
 }
 
 export function getEffectiveEnemySpeed(enemy: EnemyUnit): number {
-  const slowMult = enemy.slowTimer > 0 ? 1 - Math.min(0.7, enemy.slowFactor) : 1;
+  const slowMult = enemy.slowTimer > 0 ? 1 - Math.min(0.75, enemy.slowFactor) : 1;
   return enemy.speed * slowMult;
 }
 
@@ -216,10 +293,11 @@ export function getEffectiveEnemySpeed(enemy: EnemyUnit): number {
  */
 export function selectTowerTarget(
   tower: PlacedTower,
-  enemies: EnemyUnit[]
+  enemies: EnemyUnit[],
+  rangeOverride?: number
 ): EnemyUnit | null {
-  const stats = getTowerStats(tower.type, tower.level);
-  const rangeSq = stats.range * stats.range;
+  const range = rangeOverride ?? getTowerStats(tower.type, tower.level).range;
+  const rangeSq = range * range;
 
   let best: EnemyUnit | null = null;
   let bestMetric = -Infinity;
@@ -308,6 +386,8 @@ export function createEnemyUnit(
     heading: start.heading,
     slowTimer: 0,
     slowFactor: 0,
+    burnTimer: 0,
+    burnDps: 0,
     hitFlashTimer: 0,
     shieldPulseTimer: 2.2,
     koTimer: 0,
@@ -429,4 +509,3 @@ export function calculateTowerDps(type: TowerType, level: 1 | 2 | 3): number {
   const stats = getTowerStats(type, level);
   return Math.round(stats.damage * stats.fireRate);
 }
-

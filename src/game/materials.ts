@@ -46,6 +46,9 @@ export interface MaterialLibrary {
   beaconAmber: THREE.MeshStandardMaterial;
   beaconRed: THREE.MeshStandardMaterial;
   beaconCyan: THREE.MeshStandardMaterial;
+  routeChevron: THREE.MeshBasicMaterial;
+  burnZone: THREE.MeshBasicMaterial;
+  orbitalBeam: THREE.MeshBasicMaterial;
   dispose: () => void;
 }
 
@@ -307,6 +310,23 @@ function createDustSpriteTexture(): THREE.CanvasTexture {
   return tex;
 }
 
+function createBurnZoneTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d')!;
+  const grad = ctx.createRadialGradient(64, 64, 8, 64, 64, 60);
+  grad.addColorStop(0, 'rgba(255, 168, 52, 0.72)');
+  grad.addColorStop(0.45, 'rgba(234, 88, 12, 0.48)');
+  grad.addColorStop(0.82, 'rgba(185, 28, 28, 0.28)');
+  grad.addColorStop(1, 'rgba(153, 27, 27, 0.0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 128, 128);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
 export function createPadStencilTexture(label: string): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 256;
@@ -408,10 +428,11 @@ export function createMaterialLibrary(
   const shadowTex = trackTex(createContactShadowTexture());
   const scorchTex = trackTex(createScorchTexture());
   const dustTex = trackTex(createDustSpriteTexture());
+  const burnTex = trackTex(createBurnZoneTexture());
 
   const ground = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0xffffff,
+      color: 0xe6dfd2,
       map: groundMap,
       bumpMap: gritBump,
       bumpScale: 0.32,
@@ -823,6 +844,38 @@ export function createMaterialLibrary(
     })
   );
 
+  const routeChevron = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0xfbbf24,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    })
+  );
+
+  const burnZone = trackMat(
+    new THREE.MeshBasicMaterial({
+      map: burnTex,
+      transparent: true,
+      opacity: 0.85,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    })
+  );
+
+  const orbitalBeam = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0x67e8f9,
+      transparent: true,
+      opacity: 0.82,
+      depthWrite: false,
+    })
+  );
+
   return {
     textures,
     materials,
@@ -865,6 +918,9 @@ export function createMaterialLibrary(
     beaconAmber,
     beaconRed,
     beaconCyan,
+    routeChevron,
+    burnZone,
+    orbitalBeam,
     dispose: () => {
       textures.forEach((t) => t.dispose());
       materials.forEach((m) => m.dispose());

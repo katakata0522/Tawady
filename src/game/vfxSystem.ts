@@ -1,7 +1,9 @@
 import * as THREE from 'three';
 import { GeometryCache } from './geometryCache';
 import { MaterialLibrary } from './materials';
+import { PathSample, RoadPath, sampleRoadPathInto } from './rules';
 import { SimProjectile } from './simulation';
+import { BurnZone } from './types';
 
 interface ParticleSlot {
   active: boolean;
@@ -30,6 +32,17 @@ interface RailBeamSlot {
   duration: number;
 }
 
+interface OrbitalBeamSlot {
+  active: boolean;
+  outerMesh: THREE.Mesh;
+  coreMesh: THREE.Mesh;
+  outerMat: THREE.MeshBasicMaterial;
+  coreMat: THREE.MeshBasicMaterial;
+  elapsed: number;
+  duration: number;
+  maxRadius: number;
+}
+
 const _mat4 = new THREE.Matrix4();
 const _quat = new THREE.Quaternion();
 const _scale = new THREE.Vector3();
@@ -42,16 +55,34 @@ const _tmpColor = new THREE.Color();
 const MAX_BULLET_INSTANCES = 48;
 const MAX_SHELL_INSTANCES = 24;
 const MAX_SCORCH_INSTANCES = 24;
+const MAX_BURN_ZONE_INSTANCES = 12;
+const ROUTE_CHEVRON_COUNT = 18;
+
+function createChevronGeometry(): THREE.BufferGeometry {
+  // Crisp military arrow chevron pointing along +Z after rotating flat into XZ plane
+  const shape = new THREE.Shape();
+  shape.moveTo(0, 0.92);
+  shape.lineTo(0.86, -0.35);
+  shape.lineTo(0.54, -0.58);
+  shape.lineTo(0, 0.24);
+  shape.lineTo(-0.54, -0.58);
+  shape.lineTo(-0.86, -0.35);
+  shape.closePath();
+
+  const geo = new THREE.ShapeGeometry(shape);
+  // Rotate so shape's +Y points along world +Z and lies flat on XZ plane
+  geo.rotateX(Math.PI / 2);
+  return geo;
+}
 
 /**
  * Zero-GC Combat & Atmosphere VFX Manager:
- * - 240-slot InstancedMesh particle ring buffer (O(1) idle skip, spawn-only color upload)
- * - InstancedMesh Vulcan tracers (1 draw call) & Howitzer shells (1 draw call)
- * - InstancedMesh ground blast scorch decals (24 slots, 1 draw call)
- * - 12-slot pooled fading Railgun energy beams
- * - 20-slot pooled expanding shockwave rings (O(1) idle skip)
- * - Ambient drifting golden canyon dust motes
- * - 1 recycled dynamic flash PointLight for muzzle blasts & explosions
+ * - 240-slot InstancedMesh particle ring buffer
+ * - InstancedMesh Vulcan tracers, Howitzer shells, ground blast scorches, & burn zones
+ * - Animated 3D Route Flow Chevrons gliding along the convoy road
+ * - 12-slot pooled Railgun energy beams & 2-slot Orbital Laser beams
+ * - 24-slot pooled expanding shockwave rings
+ * - Ambient drifting golden canyon dust motes & recycled flash PointLight
  */
 export class VfxSystem {
   private scene: THREE.Scene;
@@ -71,17 +102,39 @@ export class VfxSystem {
   private bulletMat: THREE.MeshBasicMaterial;
   private shellMat: THREE.MeshStandardMaterial;
 
+  // Animated 3D Route Flow Chevrons along convoy road
+  private chevronMesh: THREE.InstancedMesh;
+  private chevronMat: THREE.MeshBasicMaterial;
+  private readonly scratchSample: PathSample = {
+    x: 0,
+    z: 0,
+    tx: 0,
+    tz: 1,
+    nx: -1,
+    nz: 0,
+    heading: 0,
+  };
+
+  // Persistent Burn Zones (Scorched Earth & Airstrike fire rings)
+  private burnZoneMesh: THREE.InstancedMesh;
+  private burnZoneMat: THREE.MeshBasicMaterial;
+
   // Pooled fading rail beams
   private railBeams: RailBeamSlot[] = [];
   private railCursor = 0;
   private activeRailCount = 0;
+
+  // Pooled Orbital Laser beams
+  private orbitalBeams: OrbitalBeamSlot[] = [];
+  private orbitalCursor = 0;
+  private activeOrbitalCount = 0;
 
   // Pooled shockwave rings
   private rings: RingSlot[] = [];
   private ringCursor = 0;
   private activeRingCount = 0;
 
-  // Instanced blast scorch decals (1 draw call for all 24 scorch marks)
+  // Instanced blast scorch decals
   private scorchMesh: THREE.InstancedMesh;
   private scorchCursor = 0;
 
@@ -124,7 +177,7 @@ export class VfxSystem {
     if (this.particleMesh.instanceColor) this.particleMesh.instanceColor.needsUpdate = true;
     this.scene.add(this.particleMesh);
 
-    // 2. Instanced Projectiles (1 draw call for all bullets + 1 draw call for all shells)
+    // 2. Instanced Projectiles
     const bulletGeo = geo.cylinder(0.055, 0.055, 1.15, 6, Math.PI / 2);
     const shellGeo = geo.sphere(0.24, 8, 8);
     this.bulletMat = new THREE.MeshBasicMaterial({ color: 0xffe082 });
@@ -144,7 +197,24 @@ export class VfxSystem {
     this.shellMesh.count = 0;
     this.scene.add(this.bulletMesh, this.shellMesh);
 
-    // 3. Pooled Railgun Beams (12 slots)
+    // 3. Animated 3D Route Flow Chevrons
+    const chevronGeo = geo.get('vfx:routeChevron', createChevronGeometry);
+    this.chevronMat = mats.routeChevron;
+    this.chevronMesh = new THREE.InstancedMesh(chevronGeo, this.chevronMat, ROUTE_CHEVRON_COUNT);
+    this.chevronMesh.frustumCulled = false;
+    this.chevronMesh.renderOrder = 4;
+    this.scene.add(this.chevronMesh);
+
+    // 4. Instanced Burn Zones
+    const burnGeo = geo.circle(1.0, 24, -Math.PI / 2);
+    this.burnZoneMat = mats.burnZone;
+    this.burnZoneMesh = new THREE.InstancedMesh(burnGeo, this.burnZoneMat, MAX_BURN_ZONE_INSTANCES);
+    this.burnZoneMesh.frustumCulled = false;
+    this.burnZoneMesh.renderOrder = 5;
+    this.burnZoneMesh.count = 0;
+    this.scene.add(this.burnZoneMesh);
+
+    // 5. Pooled Railgun Beams (12 slots)
     const railGeo = geo.cylinder(0.08, 0.08, 1.0, 6, Math.PI / 2);
     for (let i = 0; i < 12; i++) {
       const mat = new THREE.MeshBasicMaterial({
@@ -159,9 +229,44 @@ export class VfxSystem {
       this.railBeams.push({ active: false, mesh, mat, elapsed: 0, duration: 0.22 });
     }
 
-    // 4. Pooled Shockwave Rings (20 pre-allocated)
+    // 6. Pooled Orbital Laser Columns (2 slots)
+    const orbitalGeo = geo.cylinder(1.0, 1.0, 42, 16);
+    for (let i = 0; i < 2; i++) {
+      const outerMat = new THREE.MeshBasicMaterial({
+        color: 0x22d3ee,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+      const coreMat = new THREE.MeshBasicMaterial({
+        color: 0xe0f2fe,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+      });
+      const outerMesh = new THREE.Mesh(orbitalGeo, outerMat);
+      const coreMesh = new THREE.Mesh(orbitalGeo, coreMat);
+      outerMesh.visible = false;
+      coreMesh.visible = false;
+      outerMesh.renderOrder = 11;
+      coreMesh.renderOrder = 12;
+      this.scene.add(outerMesh, coreMesh);
+      this.orbitalBeams.push({
+        active: false,
+        outerMesh,
+        coreMesh,
+        outerMat,
+        coreMat,
+        elapsed: 0,
+        duration: 0.55,
+        maxRadius: 2.2,
+      });
+    }
+
+    // 7. Pooled Shockwave Rings (24 pre-allocated)
     const ringGeo = geo.ring(0.76, 1.0, 32, -Math.PI / 2);
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 24; i++) {
       const mat = new THREE.MeshBasicMaterial({
         color: 0xf59e0b,
         transparent: true,
@@ -183,7 +288,7 @@ export class VfxSystem {
       });
     }
 
-    // 5. Instanced Ground Blast Scorch Decals (24 slots, 1 draw call)
+    // 8. Instanced Ground Blast Scorch Decals
     const scorchGeo = geo.circle(1.0, 14, -Math.PI / 2);
     this.scorchMesh = new THREE.InstancedMesh(scorchGeo, mats.scorchDecal, MAX_SCORCH_INSTANCES);
     this.scorchMesh.frustumCulled = false;
@@ -195,7 +300,7 @@ export class VfxSystem {
     this.scorchMesh.instanceMatrix.needsUpdate = true;
     this.scene.add(this.scorchMesh);
 
-    // 6. Ambient Golden Canyon Dust Motes
+    // 9. Ambient Golden Canyon Dust Motes
     const dustCount = 84;
     const dustPos = new Float32Array(dustCount * 3);
     this.dustPhase = new Float32Array(dustCount);
@@ -216,8 +321,8 @@ export class VfxSystem {
     this.dustPoints.frustumCulled = false;
     this.scene.add(this.dustPoints);
 
-    // 7. Recycled Dynamic Flash PointLight
-    this.flashLight = new THREE.PointLight(0xffb454, 0, 22, 1.8);
+    // 10. Recycled Dynamic Flash PointLight
+    this.flashLight = new THREE.PointLight(0xffb454, 0, 24, 1.8);
     this.flashLight.position.set(0, -50, 0);
     this.scene.add(this.flashLight);
   }
@@ -300,6 +405,61 @@ export class VfxSystem {
     slot.mesh.visible = true;
   }
 
+  public spawnOrbitalLaser(x: number, z: number, radius: number): void {
+    const slot = this.orbitalBeams[this.orbitalCursor];
+    this.orbitalCursor = (this.orbitalCursor + 1) % this.orbitalBeams.length;
+    if (!slot.active) this.activeOrbitalCount++;
+    slot.active = true;
+    slot.elapsed = 0;
+    slot.duration = 0.58;
+    slot.maxRadius = Math.max(1.4, radius * 0.42);
+    slot.outerMesh.position.set(x, 21, z);
+    slot.coreMesh.position.set(x, 21, z);
+    slot.outerMesh.scale.set(slot.maxRadius, 1, slot.maxRadius);
+    slot.coreMesh.scale.set(slot.maxRadius * 0.42, 1, slot.maxRadius * 0.42);
+    slot.outerMat.opacity = 0.78;
+    slot.coreMat.opacity = 0.96;
+    slot.outerMesh.visible = true;
+    slot.coreMesh.visible = true;
+
+    this.spawnScorch(x, z, radius * 0.65);
+    this.spawnShockwave(x, 0.25, z, radius * 1.15, 0x22d3ee, 0.52);
+    this.spawnShockwave(x, 0.35, z, radius * 0.75, 0xe0f2fe, 0.34);
+    this.spawnBurst(x, 1.0, z, 0x67e8f9, 28, 9.5, 0.55, 8);
+    this.triggerFlash(x, 2.2, z, 0x38bdf8, 13.0, 0.25);
+  }
+
+  public spawnAirstrike(x: number, z: number, radius: number): void {
+    const offsets = [
+      [0, 0],
+      [-radius * 0.42, -radius * 0.28],
+      [radius * 0.42, radius * 0.28],
+    ];
+    for (let i = 0; i < offsets.length; i++) {
+      const bx = x + offsets[i][0];
+      const bz = z + offsets[i][1];
+      this.spawnScorch(bx, bz, radius * 0.48);
+      this.spawnShockwave(bx, 0.24, bz, radius * (i === 0 ? 1.0 : 0.72), 0xf97316, 0.44 + i * 0.08);
+      this.spawnBurst(bx, 0.8, bz, 0xfb923c, 16, 8.2, 0.52, 12);
+      this.spawnBurst(bx, 1.0, bz, 0x374151, 8, 4.4, 0.75, 2);
+    }
+    this.triggerFlash(x, 1.8, z, 0xff7b29, 12.5, 0.24);
+  }
+
+  public spawnEmpPulse(x: number, z: number, radius: number): void {
+    this.spawnShockwave(x, 0.28, z, radius, 0x38bdf8, 0.48);
+    this.spawnShockwave(x, 0.34, z, radius * 0.72, 0xe0f2fe, 0.32);
+    this.spawnBurst(x, 0.9, z, 0x7dd3fc, 22, 6.8, 0.45, 3);
+    this.triggerFlash(x, 1.4, z, 0x38bdf8, 9.0, 0.18);
+  }
+
+  public spawnCryoBomb(x: number, z: number, radius: number): void {
+    this.spawnShockwave(x, 0.26, z, radius, 0x60a5fa, 0.52);
+    this.spawnShockwave(x, 0.32, z, radius * 0.65, 0xbae6fd, 0.38);
+    this.spawnBurst(x, 0.9, z, 0x93c5fd, 24, 6.0, 0.58, 4);
+    this.triggerFlash(x, 1.4, z, 0x60a5fa, 8.5, 0.18);
+  }
+
   public spawnShockwave(
     x: number,
     y: number,
@@ -334,6 +494,60 @@ export class VfxSystem {
     _mat4.compose(_pos, _quat, _scale);
     this.scorchMesh.setMatrixAt(idx, _mat4);
     this.scorchMesh.instanceMatrix.needsUpdate = true;
+  }
+
+  /**
+   * Animates glowing tactical route chevrons gliding from NW Spawn Gate to SE Command Citadel.
+   * Bright in planning phase so enemy route is instantly readable; calmer during active combat.
+   */
+  public updateRouteGuide(roadPath: RoadPath, totalTime: number, waveActive: boolean): void {
+    const targetOpacity = waveActive ? 0.24 : 0.74;
+    this.chevronMat.opacity += (targetOpacity - this.chevronMat.opacity) * 0.12;
+
+    const spacing = roadPath.totalLength / ROUTE_CHEVRON_COUNT;
+    const travelOffset = (totalTime * (waveActive ? 4.2 : 6.4)) % spacing;
+    const sample = this.scratchSample;
+
+    for (let i = 0; i < ROUTE_CHEVRON_COUNT; i++) {
+      const dist = i * spacing + travelOffset;
+      if (dist > roadPath.totalLength - 2.2) {
+        _mat4.makeScale(0, 0, 0);
+        this.chevronMesh.setMatrixAt(i, _mat4);
+        continue;
+      }
+      sampleRoadPathInto(roadPath, dist, sample);
+      const fadeEnd = Math.min(1, dist / 4.5, (roadPath.totalLength - 2.2 - dist) / 4.5);
+      const pulse = 0.88 + Math.sin(totalTime * 3.2 - i * 0.65) * 0.12;
+      const sc = 0.78 * fadeEnd * pulse;
+      _pos.set(sample.x, 0.16, sample.z);
+      _quat.setFromAxisAngle(_up, sample.heading);
+      _scale.set(sc, 1, sc);
+      _mat4.compose(_pos, _quat, _scale);
+      this.chevronMesh.setMatrixAt(i, _mat4);
+    }
+    this.chevronMesh.instanceMatrix.needsUpdate = true;
+  }
+
+  /**
+   * Syncs persistent burning zones (Airstrike / Scorched Earth) into a single InstancedMesh.
+   */
+  public syncBurnZones(zones: readonly BurnZone[], totalTime: number): void {
+    const count = Math.min(MAX_BURN_ZONE_INSTANCES, zones.length);
+    for (let i = 0; i < count; i++) {
+      const z = zones[i];
+      const fade = Math.min(1, z.remaining / 0.8);
+      const pulse = 0.94 + Math.sin(totalTime * 7.5 + i * 1.7) * 0.06;
+      const rad = z.radius * fade * pulse;
+      _pos.set(z.x, 0.155, z.z);
+      _quat.setFromAxisAngle(_up, totalTime * 0.6 + i);
+      _scale.set(rad, 1, rad);
+      _mat4.compose(_pos, _quat, _scale);
+      this.burnZoneMesh.setMatrixAt(i, _mat4);
+    }
+    if (count !== this.burnZoneMesh.count || count > 0) {
+      this.burnZoneMesh.count = count;
+      this.burnZoneMesh.instanceMatrix.needsUpdate = true;
+    }
   }
 
   /**
@@ -388,7 +602,7 @@ export class VfxSystem {
         this.flashTimer > 0 ? this.flashMaxIntensity * (this.flashTimer / this.flashDuration) : 0;
     }
 
-    // 2. Pooled fading railgun beams (O(1) skip when idle)
+    // 2. Pooled fading railgun beams
     if (this.activeRailCount > 0) {
       for (let i = 0; i < this.railBeams.length; i++) {
         const b = this.railBeams[i];
@@ -404,7 +618,29 @@ export class VfxSystem {
       }
     }
 
-    // 3. Expanding shockwave rings (O(1) skip when idle)
+    // 3. Pooled Orbital Laser beams
+    if (this.activeOrbitalCount > 0) {
+      for (let i = 0; i < this.orbitalBeams.length; i++) {
+        const o = this.orbitalBeams[i];
+        if (!o.active) continue;
+        o.elapsed += dt;
+        const t = Math.min(1, o.elapsed / o.duration);
+        const fade = 1 - t;
+        const shrink = 1 - t * 0.65;
+        o.outerMesh.scale.set(o.maxRadius * shrink, 1, o.maxRadius * shrink);
+        o.coreMesh.scale.set(o.maxRadius * 0.42 * shrink, 1, o.maxRadius * 0.42 * shrink);
+        o.outerMat.opacity = fade * 0.78;
+        o.coreMat.opacity = fade * 0.96;
+        if (t >= 1) {
+          o.active = false;
+          o.outerMesh.visible = false;
+          o.coreMesh.visible = false;
+          this.activeOrbitalCount--;
+        }
+      }
+    }
+
+    // 4. Expanding shockwave rings
     if (this.activeRingCount > 0) {
       for (let i = 0; i < this.rings.length; i++) {
         const r = this.rings[i];
@@ -422,7 +658,7 @@ export class VfxSystem {
       }
     }
 
-    // 4. Pooled instanced particles (O(1) skip when idle; zero per-frame color writes)
+    // 5. Pooled instanced particles
     if (this.activeParticleCount > 0) {
       _quat.identity();
       for (let i = 0; i < this.particleCount; i++) {
@@ -457,7 +693,7 @@ export class VfxSystem {
       this.particleColorDirty = false;
     }
 
-    // 5. Ambient canyon dust motes (skipped while paused)
+    // 6. Ambient canyon dust motes (skipped while paused)
     if (!paused) {
       const posAttr = this.dustGeo.attributes.position as THREE.BufferAttribute;
       const arr = posAttr.array as Float32Array;
@@ -478,12 +714,21 @@ export class VfxSystem {
     this.bulletMesh.instanceMatrix.needsUpdate = true;
     this.shellMesh.count = 0;
     this.shellMesh.instanceMatrix.needsUpdate = true;
+    this.burnZoneMesh.count = 0;
+    this.burnZoneMesh.instanceMatrix.needsUpdate = true;
 
     for (let i = 0; i < this.railBeams.length; i++) {
       this.railBeams[i].active = false;
       this.railBeams[i].mesh.visible = false;
     }
     this.activeRailCount = 0;
+
+    for (let i = 0; i < this.orbitalBeams.length; i++) {
+      this.orbitalBeams[i].active = false;
+      this.orbitalBeams[i].outerMesh.visible = false;
+      this.orbitalBeams[i].coreMesh.visible = false;
+    }
+    this.activeOrbitalCount = 0;
 
     for (let i = 0; i < this.rings.length; i++) {
       this.rings[i].active = false;
@@ -513,6 +758,8 @@ export class VfxSystem {
       this.particleMesh,
       this.bulletMesh,
       this.shellMesh,
+      this.chevronMesh,
+      this.burnZoneMesh,
       this.scorchMesh,
       this.dustPoints,
       this.flashLight
@@ -525,6 +772,11 @@ export class VfxSystem {
     for (const b of this.railBeams) {
       this.scene.remove(b.mesh);
       b.mat.dispose();
+    }
+    for (const o of this.orbitalBeams) {
+      this.scene.remove(o.outerMesh, o.coreMesh);
+      o.outerMat.dispose();
+      o.coreMat.dispose();
     }
     for (const r of this.rings) {
       this.scene.remove(r.mesh);
