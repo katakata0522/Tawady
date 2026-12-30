@@ -1,0 +1,6 @@
+{
+  "name": "IRON BASTION — 鉄壁防衛戦 3D",
+  "description": "渓谷の軍事拠点を舞台に、リアルな3D砲塔を配備して敵機甲部隊の進撃を阻止するタクティカル・タワーディフェンスゲーム。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
