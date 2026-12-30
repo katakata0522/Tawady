@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React from 'react';
 import {
   Crosshair,
   Eye,
@@ -8,16 +8,28 @@ import {
   Shield,
   Sparkles,
 } from 'lucide-react';
-import { WAVES } from '../game/config';
+import { TOWER_BLUEPRINTS, TOWER_ORDER, WAVES } from '../game/config';
 import { getWaveComposition } from '../game/rules';
-import { DraftState, UpgradeCategory, UpgradeId, UpgradeRarity } from '../game/types';
-import { UPGRADE_CATALOG, getRerollCost } from '../game/upgrades';
+import {
+  DraftState,
+  TowerType,
+  UpgradeCategory,
+  UpgradeId,
+  UpgradeLevels,
+  UpgradeRarity,
+} from '../game/types';
+import { SYNERGY_TOWER_MAP, UPGRADE_CATALOG, getRerollCost } from '../game/upgrades';
 
 interface DraftModalProps {
   draft: DraftState;
   credits: number;
   freeRerollsRemaining: number;
   currentWave: number;
+  towerCounts: Record<TowerType, number>;
+  upgrades: UpgradeLevels;
+  pendingDraftCount: number;
+  peeking: boolean;
+  onSetPeeking: (peeking: boolean) => void;
   onPickUpgrade: (upgradeId: UpgradeId) => void;
   onReroll: () => void;
   onSkip: () => void;
@@ -36,6 +48,8 @@ const RARITY_STYLE: Record<UpgradeRarity, { label: string; color: string }> = {
   epic: { label: 'EPIC', color: '#f59e0b' },
 };
 
+
+
 function CategoryIcon({ category }: { category: UpgradeCategory }) {
   if (category === 'firepower') return <Crosshair className="w-4 h-4" />;
   if (category === 'synergy') return <Flame className="w-4 h-4" />;
@@ -45,39 +59,49 @@ function CategoryIcon({ category }: { category: UpgradeCategory }) {
 
 /**
  * Vampire Survivors-style 3-Choice Random Roguelike Upgrade Modal:
- * - Triggered both on Commander XP Level-Up and after clearing each Wave.
- * - Includes "戦場を確認" peek toggle so players can inspect turret placement before choosing.
- * - Displays upcoming wave composition, clear LV.1->LV.2 pips, Reroll, and Skip (+60 CR).
+ * - Displays active turret inventory + owned upgrades context so players never pick blind synergies.
+ * - Flags turret-specific upgrades with "配備中と相性◎" or "※未配備".
+ * - Shows queued multi-draft progress ("連続強化 1 / 2") when level-up and wave clear overlap.
+ * - Peek mode unlocks live battlefield camera + keeps minimal HUD & Citadel HP bar visible.
  */
-export function DraftModal({
+export const DraftModal = React.memo(function DraftModal({
   draft,
   credits,
   freeRerollsRemaining,
   currentWave,
+  towerCounts,
+  upgrades,
+  pendingDraftCount,
+  peeking,
+  onSetPeeking,
   onPickUpgrade,
   onReroll,
   onSkip,
 }: DraftModalProps) {
-  const [peeking, setPeeking] = useState(false);
-
   const rerollCost = getRerollCost(freeRerollsRemaining, draft.rerollsUsed);
   const canAffordReroll = credits >= rerollCost;
   const nextWaveIndex = Math.min(WAVES.length - 1, currentWave);
   const nextWaveDef = currentWave < WAVES.length ? WAVES[nextWaveIndex] : null;
   const nextComp = nextWaveDef ? getWaveComposition(nextWaveIndex) : [];
+  const totalTowers =
+    towerCounts.vulcan + towerCounts.howitzer + towerCounts.railgun + towerCounts.cryo;
+  const ownedUpgrades = (Object.entries(upgrades) as Array<[UpgradeId, number]>).filter(
+    ([, lv]) => lv > 0
+  );
 
-  // Peek mode: collapse modal to a crisp bottom floating button so full 3D battlefield is visible!
+  // Peek mode: collapse modal to a crisp bottom floating button while HUD + Citadel HP + camera remain active
   if (peeking) {
     return (
       <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 pointer-events-auto">
         <button
           type="button"
           data-testid="draft-resume-from-peek"
-          onClick={() => setPeeking(false)}
-          className="tactical-panel px-5 py-2.5 rounded-md border border-[#e5a93c] text-sm font-bold text-[#fef3c7] hover:bg-[#1f2937] cursor-pointer shadow-2xl flex items-center gap-2"
+          onClick={() => onSetPeeking(false)}
+          className="tactical-panel px-5 py-2.5 rounded-md border border-[#e5a93c] text-sm font-bold text-[#fef3c7] hover:bg-[#1f2937] cursor-pointer shadow-2xl flex items-center gap-2.5 whitespace-nowrap"
         >
           <Sparkles className="w-4 h-4 text-[#e5a93c]" />
           <span>3択強化の選択へ戻る</span>
+          <span className="font-tactical-mono text-[11px] text-[#94a3b8]">[Esc]</span>
         </button>
       </div>
     );
@@ -93,12 +117,22 @@ export function DraftModal({
     >
       <div className="tactical-panel w-full max-w-3xl rounded-md p-5 sm:p-6 text-[#eef2f5]">
         {/* Header */}
-        <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-white/10">
+        <div className="flex flex-wrap items-start justify-between gap-3 pb-3.5 border-b border-white/10">
           <div>
-            <div className="font-display text-xs tracking-[0.2em] uppercase text-[#e5a93c]">
-              {draft.source === 'levelup'
-                ? `COMMANDER LEVEL UP · LV.${draft.commanderLevel}`
-                : `WAVE ${draft.waveNumber} CLEARED · TACTICAL UPGRADE`}
+            <div className="flex items-center gap-2.5">
+              <span className="font-display text-xs tracking-[0.2em] uppercase text-[#e5a93c]">
+                {draft.source === 'levelup'
+                  ? `COMMANDER LEVEL UP · LV.${draft.commanderLevel}`
+                  : `WAVE ${draft.waveNumber} CLEARED · TACTICAL UPGRADE`}
+              </span>
+              {pendingDraftCount > 0 && (
+                <span
+                  data-testid="draft-queue-indicator"
+                  className="font-tactical-mono text-[11px] font-bold text-[#7dd3fc]"
+                >
+                  · 連続強化 1/{1 + pendingDraftCount}
+                </span>
+              )}
             </div>
             <h2
               id="draft-modal-title"
@@ -107,7 +141,7 @@ export function DraftModal({
               強化モジュールを1つ選択せよ
             </h2>
             {nextWaveDef && (
-              <div className="text-[11px] font-tactical-mono text-[#cbd5e1] mt-1.5">
+              <div className="text-[11px] font-tactical-mono text-[#cbd5e1] mt-1">
                 <span className="text-[#9aa5b1] mr-1.5">
                   次波 W{nextWaveDef.waveNumber}:
                 </span>
@@ -120,7 +154,7 @@ export function DraftModal({
             <button
               type="button"
               data-testid="draft-peek-btn"
-              onClick={() => setPeeking(true)}
+              onClick={() => onSetPeeking(true)}
               className="px-3 py-1.5 rounded bg-white/10 border border-white/15 hover:bg-white/18 text-xs font-bold text-[#e2e8f0] cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
             >
               <Eye className="w-3.5 h-3.5 text-[#7dd3fc]" />
@@ -133,13 +167,66 @@ export function DraftModal({
           </div>
         </div>
 
+        {/* Concise Battlefield Context Strip: Deployed Turrets + Owned Upgrades count */}
+        <div
+          data-testid="draft-context-strip"
+          className="flex flex-wrap items-center justify-between gap-2 py-2 border-b border-white/8 text-[11px] text-[#cbd5e1]"
+        >
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+            <span className="text-[#94a3b8]">配備中:</span>
+            {totalTowers === 0 ? (
+              <span className="text-[#94a3b8]">砲塔なし</span>
+            ) : (
+              TOWER_ORDER.map((t) => {
+                const count = towerCounts[t];
+                const shortName = TOWER_BLUEPRINTS[t].name
+                  .replace('砲塔', '')
+                  .replace('妨害塔', '');
+                return (
+                  <span
+                    key={t}
+                    className={`font-tactical-mono ${
+                      count > 0 ? 'text-white font-bold' : 'text-[#64748b]'
+                    }`}
+                  >
+                    {shortName}×{count}
+                  </span>
+                );
+              })
+            )}
+          </div>
+          {ownedUpgrades.length > 0 && (
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-tactical-mono text-[10px]">
+              <span className="text-[#94a3b8]">所持:</span>
+              {ownedUpgrades.slice(0, 4).map(([id, lv]) => {
+                const def = UPGRADE_CATALOG[id];
+                if (!def) return null;
+                return (
+                  <span key={id} className="text-[#e2e8f0]">
+                    <span style={{ color: def.accentHex }}>{def.name}</span>{' '}
+                    <span className="text-[#fde68a]">Lv.{lv}</span>
+                  </span>
+                );
+              })}
+              {ownedUpgrades.length > 4 && (
+                <span className="text-[#94a3b8]">+{ownedUpgrades.length - 4}</span>
+              )}
+            </div>
+          )}
+        </div>
+
         {/* 3 Random Vampire Survivors-style Upgrade Choices */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 my-5">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 my-4">
           {draft.choices.map((offer, idx) => {
             const def = UPGRADE_CATALOG[offer.id];
             if (!def) return null;
             const rarity = RARITY_STYLE[def.rarity];
             const isNew = offer.currentLevel === 0;
+            const targetTower = SYNERGY_TOWER_MAP[offer.id];
+            const hasSynergyTower = targetTower ? towerCounts[targetTower] > 0 : null;
+            const targetShortName = targetTower
+              ? TOWER_BLUEPRINTS[targetTower].name.replace('砲塔', '').replace('妨害塔', '')
+              : '';
 
             return (
               <button
@@ -182,7 +269,7 @@ export function DraftModal({
                     {def.name}
                   </h3>
 
-                  <div className="flex items-center gap-2 text-[10px] mt-1">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] mt-1">
                     <span
                       className="font-display tracking-widest font-bold"
                       style={{ color: rarity.color }}
@@ -193,6 +280,22 @@ export function DraftModal({
                       ·
                     </span>
                     <span className="text-[#94a3b8]">{def.tag}</span>
+                    {hasSynergyTower === true && (
+                      <>
+                        <span className="text-[#64748b]" aria-hidden="true">
+                          ·
+                        </span>
+                        <span className="font-bold text-[#4ade80]">配備中と相性◎</span>
+                      </>
+                    )}
+                    {hasSynergyTower === false && (
+                      <>
+                        <span className="text-[#64748b]" aria-hidden="true">
+                          ·
+                        </span>
+                        <span className="text-[#fbbf24]">※{targetShortName}未配備</span>
+                      </>
+                    )}
                   </div>
 
                   {/* Level Pip Bar (Max 5) */}
@@ -272,4 +375,4 @@ export function DraftModal({
       </div>
     </div>
   );
-}
+});

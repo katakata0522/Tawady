@@ -215,6 +215,7 @@ export interface EnemyScreenMarker {
   isBoss: boolean;
   slowed: boolean;
   burning: boolean;
+  targeted: boolean;
 }
 
 export type PopupKind =
@@ -250,11 +251,44 @@ export interface SpawnGateAnchor {
   screenY: number;
 }
 
+export interface CitadelAnchor {
+  visible: boolean;
+  screenX: number;
+  screenY: number;
+}
+
+export interface TowerBadgeAnchor {
+  id: string;
+  padId: string;
+  level: 1 | 2 | 3;
+  canUpgrade: boolean;
+  screenX: number;
+  screenY: number;
+}
+
+export interface HoveredEmptyPadAnchor {
+  padId: string;
+  label: string;
+  screenX: number;
+  screenY: number;
+}
+
+export interface SkillAimAnchor {
+  screenX: number;
+  screenY: number;
+  count: number;
+  accentHex: string;
+}
+
 export interface WorldOverlayState {
   markers: EnemyScreenMarker[];
   popups: FloatingPopup[];
   spawnGate: SpawnGateAnchor;
+  citadel: CitadelAnchor;
   radial: RadialAnchorState | null;
+  towerBadges: TowerBadgeAnchor[];
+  hoveredEmptyPad: HoveredEmptyPadAnchor | null;
+  skillAim: SkillAimAnchor | null;
 }
 
 export interface MvpTowerSummary {
@@ -285,6 +319,8 @@ export interface HudSnapshot {
   selectedTower: PlacedTower | null;
   hoveredPadId: string | null;
   radialOpen: boolean;
+  radialPadId: string | null;
+  showAllRanges: boolean;
   cameraPreset: CameraPreset;
   muted: boolean;
   announcement: string | null;
@@ -300,6 +336,8 @@ export interface HudSnapshot {
   skills: TacticalSkillState[];
   armedSkillId: TacticalSkillId | null;
   upgrades: UpgradeLevels;
+  towerCounts: Record<TowerType, number>;
+  pendingDraftCount: number;
   freeRerollsRemaining: number;
   draft: DraftState | null;
   mvpTower: MvpTowerSummary | null;

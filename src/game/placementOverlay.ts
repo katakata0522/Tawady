@@ -2,11 +2,12 @@ import * as THREE from 'three';
 import { TOWER_BLUEPRINTS, TOWER_ORDER } from './config';
 import { GeometryCache } from './geometryCache';
 import { MaterialLibrary } from './materials';
-import { canAffordBuild, getEffectiveStatsForTier, getEffectiveTowerStats } from './rules';
+import { canAffordBuild, getEffectiveStatsInto } from './rules';
 import {
   GamePhase,
   PlacedTower,
   TacticalSkillDefinition,
+  TowerLevelStats,
   TowerType,
   UpgradeLevels,
 } from './types';
@@ -15,6 +16,22 @@ import { PadVisual } from './worldBuilder';
 
 const _tmpRangePos = new THREE.Vector3();
 const _tmpColor = new THREE.Color();
+const _scratchStats: TowerLevelStats = {
+  damage: 0,
+  range: 0,
+  fireRate: 0,
+  splashRadius: 0,
+  slowFactor: 0,
+  slowDuration: 0,
+  armorPierce: 0,
+  upgradeCost: 0,
+};
+const TOWER_ACCENT_HEX: Record<TowerType, number> = {
+  vulcan: new THREE.Color(TOWER_BLUEPRINTS.vulcan.accentHex).getHex(),
+  howitzer: new THREE.Color(TOWER_BLUEPRINTS.howitzer.accentHex).getHex(),
+  railgun: new THREE.Color(TOWER_BLUEPRINTS.railgun.accentHex).getHex(),
+  cryo: new THREE.Color(TOWER_BLUEPRINTS.cryo.accentHex).getHex(),
+};
 
 export interface OverlayUpdateState {
   phase: GamePhase;
@@ -27,6 +44,8 @@ export interface OverlayUpdateState {
   armedSkill: TacticalSkillDefinition | null;
   groundCursor: { x: number; z: number } | null;
   upgrades: UpgradeLevels;
+  showAllRanges: boolean;
+  towers: Iterable<PlacedTower>;
   padToTowerId: ReadonlyMap<string, string>;
   pads: readonly PadVisual[];
   padById: ReadonlyMap<string, PadVisual>;
@@ -49,6 +68,7 @@ export class PlacementOverlay {
   private targetDisc: THREE.Mesh;
   private targetCrossX: THREE.Mesh;
   private targetCrossZ: THREE.Mesh;
+  private allRangeRings: THREE.Mesh[] = [];
   private ghostRigs = new Map<TowerType, GhostRig>();
 
   constructor(scene: THREE.Scene, mats: MaterialLibrary, geo: GeometryCache) {
@@ -159,6 +179,24 @@ export class PlacementOverlay {
       this.targetCrossX,
       this.targetCrossZ
     );
+
+    for (let i = 0; i < 12; i++) {
+      const rMesh = new THREE.Mesh(
+        geo.ring(0.975, 1.0, 48, -Math.PI / 2),
+        new THREE.MeshBasicMaterial({
+          color: 0xe5a93c,
+          transparent: true,
+          opacity: 0.42,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        })
+      );
+      rMesh.visible = false;
+      rMesh.frustumCulled = false;
+      rMesh.renderOrder = 6;
+      this.scene.add(rMesh);
+      this.allRangeRings.push(rMesh);
+    }
 
     for (const type of TOWER_ORDER) {
       const ghost = createGhostTurretMesh(type, mats, geo);
@@ -276,10 +314,10 @@ export class PlacementOverlay {
 
     if (state.selectedTower) {
       const tw = state.selectedTower;
-      const stats = getEffectiveTowerStats(tw, state.upgrades, false);
+      const stats = getEffectiveStatsInto(tw.type, tw.level, state.upgrades, false, _scratchStats);
       _tmpRangePos.set(tw.x, 0.44, tw.z);
       rangeRadius = stats.range;
-      rangeHex = _tmpColor.set(TOWER_BLUEPRINTS[tw.type].accentHex).getHex();
+      rangeHex = TOWER_ACCENT_HEX[tw.type];
       hasRange = true;
     } else if (
       activePadId &&
@@ -289,12 +327,10 @@ export class PlacementOverlay {
     ) {
       const padVis = state.padById.get(activePadId);
       if (padVis) {
-        const stats = getEffectiveStatsForTier(ghostType, 1, state.upgrades, false);
+        const stats = getEffectiveStatsInto(ghostType, 1, state.upgrades, false, _scratchStats);
         _tmpRangePos.set(padVis.worldPos.x, 0.44, padVis.worldPos.z);
         rangeRadius = stats.range;
-        rangeHex = affordable
-          ? _tmpColor.set(TOWER_BLUEPRINTS[ghostType].accentHex).getHex()
-          : 0xef4444;
+        rangeHex = affordable ? TOWER_ACCENT_HEX[ghostType] : 0xef4444;
         hasRange = true;
       }
     }
@@ -311,6 +347,24 @@ export class PlacementOverlay {
     } else {
       this.rangeRing.visible = false;
       this.rangeDisc.visible = false;
+    }
+
+    // 6. Optional All-Turret Firing Range Overlay (Alt hold or toolbar toggle)
+    let ringIdx = 0;
+    if (state.showAllRanges && (canEdit || state.phase === 'draft')) {
+      for (const tw of state.towers) {
+        if (ringIdx >= this.allRangeRings.length) break;
+        if (state.selectedTower && tw.id === state.selectedTower.id) continue;
+        const stats = getEffectiveStatsInto(tw.type, tw.level, state.upgrades, false, _scratchStats);
+        const mesh = this.allRangeRings[ringIdx++];
+        mesh.visible = true;
+        mesh.position.set(tw.x, 0.36, tw.z);
+        mesh.scale.set(stats.range, 1, stats.range);
+        (mesh.material as THREE.MeshBasicMaterial).color.setHex(TOWER_ACCENT_HEX[tw.type]);
+      }
+    }
+    for (; ringIdx < this.allRangeRings.length; ringIdx++) {
+      this.allRangeRings[ringIdx].visible = false;
     }
   }
 
@@ -330,6 +384,11 @@ export class PlacementOverlay {
     (this.targetRing.material as THREE.Material).dispose();
     (this.targetDisc.material as THREE.Material).dispose();
     (this.targetCrossX.material as THREE.Material).dispose();
+    for (const rMesh of this.allRangeRings) {
+      this.scene.remove(rMesh);
+      (rMesh.material as THREE.Material).dispose();
+    }
+    this.allRangeRings = [];
     for (const ghost of this.ghostRigs.values()) {
       this.scene.remove(ghost.root);
     }

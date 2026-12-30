@@ -33,6 +33,10 @@ export interface RoadPath {
   points: Vec2[];
   cumDist: number[];
   totalLength: number;
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
 }
 
 /**
@@ -45,6 +49,10 @@ export function buildRoadPath(
 ): RoadPath {
   const points: Vec2[] = [];
   const n = controlPoints.length;
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
 
   for (let i = 0; i < n - 1; i++) {
     const p0 = controlPoints[Math.max(0, i - 1)];
@@ -70,6 +78,10 @@ export function buildRoadPath(
           (-p0.z + p2.z) * t +
           (2 * p0.z - 5 * p1.z + 4 * p2.z - p3.z) * t2 +
           (-p0.z + 3 * p1.z - 3 * p2.z + p3.z) * t3);
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
       points.push({ x, z });
     }
   }
@@ -83,7 +95,7 @@ export function buildRoadPath(
     cumDist.push(total);
   }
 
-  return { points, cumDist, totalLength: total };
+  return { points, cumDist, totalLength: total, minX, maxX, minZ, maxZ };
 }
 
 export function sampleRoadPathInto(path: RoadPath, distance: number, out: PathSample): PathSample {
@@ -136,14 +148,15 @@ export function getTowerStats(type: TowerType, level: 1 | 2 | 3): TowerLevelStat
 }
 
 /**
- * Computes effective combat stats for a turret tier after applying stackable
- * Vampire Survivors-style roguelike upgrades and active Overdrive buff.
+ * Computes effective combat stats into a caller-supplied output object (zero GC allocation).
+ * Identical math to getEffectiveStatsForTier.
  */
-export function getEffectiveStatsForTier(
+export function getEffectiveStatsInto(
   type: TowerType,
   level: 1 | 2 | 3,
-  upgrades: UpgradeLevels = {},
-  overdriveActive = false
+  upgrades: UpgradeLevels,
+  overdriveActive: boolean,
+  out: TowerLevelStats
 ): TowerLevelStats {
   const base = getTowerStats(type, level);
   const tungstenLv = getUpgradeLevel(upgrades, 'tungsten_rounds');
@@ -159,27 +172,42 @@ export function getEffectiveStatsForTier(
   if (type === 'vulcan' && vulcanLv > 0) dmgMult += vulcanLv * 0.18;
 
   const rateMult = (1 + autoloaderLv * 0.14) * (overdriveActive ? 2.0 : 1.0);
-  const armorPierce = Math.min(1, base.armorPierce + tungstenLv * 0.18);
-  const range = base.range + opticsLv * 1.4;
-  const splashRadius =
+  out.damage = Math.round(base.damage * dmgMult);
+  out.range = base.range + opticsLv * 1.4;
+  out.fireRate = base.fireRate * rateMult;
+  out.splashRadius =
     base.splashRadius > 0 && type === 'howitzer'
       ? base.splashRadius + incendiaryLv * 0.6
       : base.splashRadius;
-  const slowFactor =
+  out.slowFactor =
     base.slowFactor > 0 ? Math.min(0.75, base.slowFactor + cryoLv * 0.05) : base.slowFactor;
-  const slowDuration =
+  out.slowDuration =
     base.slowDuration > 0 ? base.slowDuration + cryoLv * 0.7 : base.slowDuration;
+  out.armorPierce = Math.min(1, base.armorPierce + tungstenLv * 0.18);
+  out.upgradeCost = base.upgradeCost;
+  return out;
+}
 
-  return {
-    damage: Math.round(base.damage * dmgMult),
-    range,
-    fireRate: base.fireRate * rateMult,
-    splashRadius,
-    slowFactor,
-    slowDuration,
-    armorPierce,
-    upgradeCost: base.upgradeCost,
-  };
+/**
+ * Computes effective combat stats for a turret tier after applying stackable
+ * Vampire Survivors-style roguelike upgrades and active Overdrive buff.
+ */
+export function getEffectiveStatsForTier(
+  type: TowerType,
+  level: 1 | 2 | 3,
+  upgrades: UpgradeLevels = {},
+  overdriveActive = false
+): TowerLevelStats {
+  return getEffectiveStatsInto(type, level, upgrades, overdriveActive, {
+    damage: 0,
+    range: 0,
+    fireRate: 0,
+    splashRadius: 0,
+    slowFactor: 0,
+    slowDuration: 0,
+    armorPierce: 0,
+    upgradeCost: 0,
+  });
 }
 
 export function getEffectiveTowerStats(
@@ -219,19 +247,32 @@ export function calculateEarlyCallBonus(remainingSeconds: number): number {
   return Math.max(5, Math.round(ratio * EARLY_CALL_MAX_BONUS));
 }
 
+export interface DamageResult {
+  dealtShield: number;
+  dealtHp: number;
+  totalDealt: number;
+  mitigated: boolean;
+  killed: boolean;
+}
+
 /**
- * Applies damage with flat armor mitigation, armor pierce, optional vulnerability multiplier
- * (such as Cryo Shatter), and shield damage bonus (EMP Capacitor).
+ * Zero-allocation variant of applyDamageToEnemy writing into a caller-supplied DamageResult.
  */
-export function applyDamageToEnemy(
+export function applyDamageToEnemyInto(
   enemy: EnemyUnit,
   rawDamage: number,
   armorPierce: number,
-  damageMultiplier = 1,
-  shieldDamageMultiplier = 1
-): { dealtShield: number; dealtHp: number; totalDealt: number; mitigated: boolean; killed: boolean } {
+  damageMultiplier: number,
+  shieldDamageMultiplier: number,
+  out: DamageResult
+): DamageResult {
   if (!enemy.alive || enemy.koTimer > 0) {
-    return { dealtShield: 0, dealtHp: 0, totalDealt: 0, mitigated: false, killed: false };
+    out.dealtShield = 0;
+    out.dealtHp = 0;
+    out.totalDealt = 0;
+    out.mitigated = false;
+    out.killed = false;
+    return out;
   }
 
   const scaledDamage = Math.max(1, rawDamage * damageMultiplier);
@@ -241,11 +282,12 @@ export function applyDamageToEnemy(
   let mitigated = false;
 
   if (enemy.shield > 0) {
-    const shieldPoolDamage = remaining * Math.max(1, shieldDamageMultiplier);
+    const effShieldMult = shieldDamageMultiplier > 1 ? shieldDamageMultiplier : 1;
+    const shieldPoolDamage = remaining * effShieldMult;
     const absorbed = Math.min(enemy.shield, shieldPoolDamage);
     enemy.shield = Math.max(0, enemy.shield - absorbed);
     dealtShield = absorbed;
-    remaining = Math.max(0, remaining - absorbed / Math.max(1, shieldDamageMultiplier));
+    remaining = Math.max(0, remaining - absorbed / effShieldMult);
   }
 
   if (remaining > 0) {
@@ -261,12 +303,38 @@ export function applyDamageToEnemy(
 
   enemy.hitFlashTimer = 0.08;
 
-  const totalDealt = dealtShield + dealtHp;
+  out.dealtShield = dealtShield;
+  out.dealtHp = dealtHp;
+  out.totalDealt = dealtShield + dealtHp;
+  out.mitigated = mitigated;
   if (enemy.hp <= 0) {
     enemy.koTimer = enemy.koDuration;
-    return { dealtShield, dealtHp, totalDealt, mitigated, killed: true };
+    out.killed = true;
+  } else {
+    out.killed = false;
   }
-  return { dealtShield, dealtHp, totalDealt, mitigated, killed: false };
+  return out;
+}
+
+/**
+ * Applies damage with flat armor mitigation, armor pierce, optional vulnerability multiplier
+ * (such as Cryo Shatter), and shield damage bonus (EMP Capacitor).
+ */
+export function applyDamageToEnemy(
+  enemy: EnemyUnit,
+  rawDamage: number,
+  armorPierce: number,
+  damageMultiplier = 1,
+  shieldDamageMultiplier = 1
+): DamageResult {
+  return applyDamageToEnemyInto(
+    enemy,
+    rawDamage,
+    armorPierce,
+    damageMultiplier,
+    shieldDamageMultiplier,
+    { dealtShield: 0, dealtHp: 0, totalDealt: 0, mitigated: false, killed: false }
+  );
 }
 
 export function applySlowToEnemy(
@@ -434,9 +502,9 @@ export function computeGroundDistanceToRoad(
 }
 
 /**
- * Natural canyon terrain elevation function used by terrain mesh, props, pads, and road grounding.
+ * Evaluates terrain height using a precomputed distance to road (avoids duplicate road scans during terrain generation).
  */
-export function groundHeightAt(x: number, z: number, path?: RoadPath): number {
+export function groundHeightWithRoadDist(x: number, z: number, roadDist?: number): number {
   const distFromCenter = Math.hypot(x * 0.78, z * 0.95);
   // Subtle natural undulating valley floor
   const undulation =
@@ -452,15 +520,23 @@ export function groundHeightAt(x: number, z: number, path?: RoadPath): number {
   }
 
   // Flatten valley basin near road so road sits cleanly flush at y ≈ 0.04
-  if (path) {
-    const roadDist = computeGroundDistanceToRoad(x, z, path);
-    if (roadDist < 4.4) {
-      const blend = Math.max(0, Math.min(1, (roadDist - 2.6) / 1.8));
-      return (undulation + rimRise) * blend;
-    }
+  if (roadDist !== undefined && roadDist < 4.4) {
+    const blend = Math.max(0, Math.min(1, (roadDist - 2.6) / 1.8));
+    return (undulation + rimRise) * blend;
   }
 
   return undulation + rimRise;
+}
+
+/**
+ * Natural canyon terrain elevation function used by terrain mesh, props, pads, and road grounding.
+ */
+export function groundHeightAt(x: number, z: number, path?: RoadPath): number {
+  return groundHeightWithRoadDist(
+    x,
+    z,
+    path ? computeGroundDistanceToRoad(x, z, path) : undefined
+  );
 }
 
 export function cycleTargetPriority(current: TargetPriority): TargetPriority {
@@ -475,10 +551,16 @@ export interface WaveCompositionEntry {
   count: number;
 }
 
+const waveCompositionCache = new Map<number, WaveCompositionEntry[]>();
+
 /**
  * Aggregates enemy vehicle counts for a given 0-based wave index so the HUD can preview threats.
+ * Memoized since WAVES config is static.
  */
 export function getWaveComposition(waveIndex: number): WaveCompositionEntry[] {
+  const cached = waveCompositionCache.get(waveIndex);
+  if (cached) return cached;
+
   const wave = WAVES[waveIndex];
   if (!wave) return [];
 
@@ -495,11 +577,13 @@ export function getWaveComposition(waveIndex: number): WaveCompositionEntry[] {
     }
   }
 
-  return order.map((type) => ({
+  const result = order.map((type) => ({
     type,
     name: ENEMY_BLUEPRINTS[type].name,
     count: totals.get(type) ?? 0,
   }));
+  waveCompositionCache.set(waveIndex, result);
+  return result;
 }
 
 /**

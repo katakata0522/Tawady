@@ -2,11 +2,24 @@ import {
   EnemyType,
   TacticalSkillDefinition,
   TacticalSkillId,
+  TowerType,
   UpgradeChoiceOffer,
   UpgradeDefinition,
   UpgradeId,
   UpgradeLevels,
 } from './types';
+
+export const SYNERGY_TOWER_MAP: Partial<Record<UpgradeId, TowerType>> = {
+  vulcan_barrage: 'vulcan',
+  incendiary_cluster: 'howitzer',
+  railgun_overcharge: 'railgun',
+  cryo_core: 'cryo',
+};
+
+export interface DraftWeightContext {
+  towerCounts?: Partial<Record<TowerType, number>>;
+  baseHpRatio?: number;
+}
 
 export const TACTICAL_SKILL_ORDER: TacticalSkillId[] = ['airstrike', 'emp', 'overdrive'];
 
@@ -224,8 +237,9 @@ export function getXpForEnemy(type: EnemyType): number {
 }
 
 export function getXpRequiredForLevel(level: number): number {
-  // Smooth Vampire Survivors-style XP curve: quick Level 2 during Wave 1/2, steady cadence after
-  return Math.round(65 + (level - 1) * 45 + (level - 1) * (level - 1) * 10);
+  // Wave 1 yields 72 XP (6 buggies * 12) -> ends at 82% bar with 1 clean Wave-Clear draft;
+  // LV.2 pops smoothly mid-Wave 2, avoiding back-to-back modals in Wave 1.
+  return Math.round(88 + (level - 1) * 52 + (level - 1) * (level - 1) * 11);
 }
 
 export function getRerollCost(freeRerollsRemaining: number, rerollsUsed: number): number {
@@ -234,14 +248,23 @@ export function getRerollCost(freeRerollsRemaining: number, rerollsUsed: number)
 }
 
 /**
- * Generates 3 unique Vampire Survivors-style upgrade choices,
- * prioritizing non-maxed upgrades and gently weighting rare/epic upgrades as waves progress.
+ * Generates 3 unique Vampire Survivors-style upgrade choices with battlefield context weighting:
+ * - Boosts synergies matching currently deployed turrets and existing build levels.
+ * - Dampens undeployed turret-specific upgrades early and caps them at most 1 per 3-card draw.
+ * - Gates anti-shield `emp_capacitor` out of Waves 1–2 (before shielded Aegis units appear in Wave 4).
+ * - Scales `citadel_nanobots` gently down at full HP early and boosts it when Citadel HP drops.
  */
 export function generateUpgradeChoices(
   upgrades: UpgradeLevels,
   waveNumber: number,
-  rng: () => number = Math.random
+  contextOrRng?: DraftWeightContext | (() => number),
+  maybeRng?: () => number
 ): UpgradeChoiceOffer[] {
+  const context: DraftWeightContext =
+    typeof contextOrRng === 'function' || contextOrRng === undefined ? {} : contextOrRng;
+  const rng: () => number =
+    typeof contextOrRng === 'function' ? contextOrRng : maybeRng ?? Math.random;
+
   const eligible = ALL_UPGRADE_IDS.filter((id) => {
     const def = UPGRADE_CATALOG[id];
     return getUpgradeLevel(upgrades, id) < def.maxLevel;
@@ -249,17 +272,66 @@ export function generateUpgradeChoices(
 
   if (eligible.length === 0) return [];
 
-  const weighted = eligible.map((id) => {
+  const counts = context.towerCounts;
+  const totalTowers = counts
+    ? (counts.vulcan ?? 0) + (counts.howitzer ?? 0) + (counts.railgun ?? 0) + (counts.cryo ?? 0)
+    : 0;
+  const baseHpRatio = context.baseHpRatio ?? 1;
+
+  // Exclude anti-shield emp_capacitor in Waves 1–2 (Aegis first arrives in Wave 4) when enough other upgrades exist
+  const waveFiltered =
+    waveNumber <= 2 && eligible.length > 3
+      ? eligible.filter((id) => id !== 'emp_capacitor')
+      : eligible;
+
+  const weighted = waveFiltered.map((id) => {
     const def = UPGRADE_CATALOG[id];
     const currentLv = getUpgradeLevel(upgrades, id);
-    let weight = def.rarity === 'epic' ? (waveNumber >= 2 ? 0.85 : 0.45) : def.rarity === 'rare' ? 1.15 : 1.35;
+    let weight =
+      def.rarity === 'epic'
+        ? waveNumber >= 2
+          ? 0.85
+          : 0.45
+        : def.rarity === 'rare'
+        ? 1.15
+        : 1.35;
+
     // Slight Vampire Survivors bias toward leveling existing build items so synergies feel cohesive
     if (currentLv > 0) weight *= 1.35;
-    return { id, weight };
+
+    // Context-aware turret synergy weighting
+    const targetTower = SYNERGY_TOWER_MAP[id];
+    let isUndeployedSynergy = false;
+    if (targetTower && totalTowers > 0 && counts) {
+      const deployedCount = counts[targetTower] ?? 0;
+      if (deployedCount > 0) {
+        weight *= 1.7;
+      } else {
+        isUndeployedSynergy = true;
+        weight *= waveNumber <= 3 ? 0.25 : 0.55;
+      }
+    }
+
+    // Wave-aware anti-shield ramp starting Wave 3 (preparing right before Wave 4 Aegis)
+    if (id === 'emp_capacitor' && waveNumber >= 3 && waveNumber <= 5) {
+      weight *= 1.3;
+    }
+
+    // Citadel HP awareness for repair nanobots
+    if (id === 'citadel_nanobots') {
+      if (baseHpRatio < 0.75) {
+        weight *= 1.65;
+      } else if (baseHpRatio >= 0.99 && waveNumber <= 2) {
+        weight *= 0.55;
+      }
+    }
+
+    return { id, weight, isUndeployedSynergy };
   });
 
   const picked: UpgradeChoiceOffer[] = [];
-  const pool = weighted.slice();
+  let pool = weighted.slice();
+  let pickedUndeployedCount = 0;
 
   while (picked.length < 3 && pool.length > 0) {
     const total = pool.reduce((sum, item) => sum + item.weight, 0);
@@ -279,6 +351,18 @@ export function generateUpgradeChoices(
       currentLevel,
       nextLevel: currentLevel + 1,
     });
+
+    // Guarantee at most 1 undeployed turret-specific card per 3-choice draw whenever alternatives exist
+    if (chosen.isUndeployedSynergy) {
+      pickedUndeployedCount += 1;
+      if (pickedUndeployedCount >= 1) {
+        const remainingNeeded = 3 - picked.length;
+        const nonUndeployed = pool.filter((item) => !item.isUndeployedSynergy);
+        if (nonUndeployed.length >= remainingNeeded) {
+          pool = nonUndeployed;
+        }
+      }
+    }
   }
 
   return picked;

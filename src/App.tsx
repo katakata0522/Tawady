@@ -13,6 +13,7 @@ import { TitleScreen } from './components/TitleScreen';
 import { WorldAnchorsOverlay } from './components/WorldAnchorsOverlay';
 import { MAX_BASE_HP, STARTING_CREDITS, WAVES } from './game/config';
 import { TowerDefenseEngine } from './game/engine';
+import { cycleTargetPriority } from './game/rules';
 import { loadRecords } from './game/storage';
 import {
   HudSnapshot,
@@ -45,6 +46,8 @@ const INITIAL_HUD: HudSnapshot = {
   selectedTower: null,
   hoveredPadId: null,
   radialOpen: false,
+  radialPadId: null,
+  showAllRanges: false,
   cameraPreset: 'tactical',
   muted: false,
   announcement: null,
@@ -63,6 +66,8 @@ const INITIAL_HUD: HudSnapshot = {
   })),
   armedSkillId: null,
   upgrades: {},
+  towerCounts: { vulcan: 0, howitzer: 0, railgun: 0, cryo: 0 },
+  pendingDraftCount: 0,
   freeRerollsRemaining: 1,
   draft: null,
   mvpTower: null,
@@ -72,7 +77,18 @@ const EMPTY_OVERLAY: WorldOverlayState = {
   markers: [],
   popups: [],
   spawnGate: { visible: false, screenX: 0, screenY: 0 },
+  citadel: { visible: false, screenX: 0, screenY: 0 },
   radial: null,
+  towerBadges: [],
+  hoveredEmptyPad: null,
+  skillAim: null,
+};
+
+const RADIAL_KEY_TOWER: Record<string, TowerType> = {
+  KeyZ: 'vulcan',
+  KeyX: 'howitzer',
+  KeyC: 'railgun',
+  KeyV: 'cryo',
 };
 
 export default function App() {
@@ -80,6 +96,7 @@ export default function App() {
   const engineRef = useRef<TowerDefenseEngine | null>(null);
   const hudRef = useRef<HudSnapshot>(INITIAL_HUD);
   const intelOpenRef = useRef(false);
+  const draftPeekingRef = useRef(false);
 
   const [hud, setHud] = useState<HudSnapshot>(() => ({
     ...INITIAL_HUD,
@@ -87,9 +104,18 @@ export default function App() {
   }));
   const [overlay, setOverlay] = useState<WorldOverlayState>(EMPTY_OVERLAY);
   const [intelOpen, setIntelOpen] = useState(false);
+  const [draftPeeking, setDraftPeeking] = useState(false);
 
   hudRef.current = hud;
   intelOpenRef.current = intelOpen;
+  draftPeekingRef.current = draftPeeking;
+
+  // Reset peek state whenever leaving draft phase
+  useEffect(() => {
+    if (hud.phase !== 'draft' && draftPeeking) {
+      setDraftPeeking(false);
+    }
+  }, [hud.phase, draftPeeking]);
 
   // Mount Three.js WebGLRenderer once in an isolated sibling container
   useEffect(() => {
@@ -120,11 +146,13 @@ export default function App() {
       document.activeElement.blur();
     }
     setIntelOpen(false);
+    setDraftPeeking(false);
     engineRef.current?.startNewGame();
   }, []);
 
   const handleTitle = useCallback(() => {
     setIntelOpen(false);
+    setDraftPeeking(false);
     engineRef.current?.returnToTitle();
   }, []);
 
@@ -168,7 +196,14 @@ export default function App() {
     engineRef.current?.setSelectedTowerPriority(priority);
   }, []);
 
+  const handleSetDraftPeeking = useCallback((peeking: boolean) => {
+    setDraftPeeking(peeking);
+    engineRef.current?.setDraftPeeking(peeking);
+  }, []);
+
   const handlePickUpgrade = useCallback((upgradeId: UpgradeId) => {
+    setDraftPeeking(false);
+    engineRef.current?.setDraftPeeking(false);
     engineRef.current?.pickUpgrade(upgradeId);
   }, []);
 
@@ -177,6 +212,8 @@ export default function App() {
   }, []);
 
   const handleSkipDraft = useCallback(() => {
+    setDraftPeeking(false);
+    engineRef.current?.setDraftPeeking(false);
     engineRef.current?.skipDraft();
   }, []);
 
@@ -184,8 +221,8 @@ export default function App() {
     engineRef.current?.toggleSpeed();
   }, []);
 
-  const handleCycleCamera = useCallback(() => {
-    engineRef.current?.cycleCameraPreset();
+  const handleToggleAllRanges = useCallback(() => {
+    engineRef.current?.toggleAllRanges();
   }, []);
 
   const handleResetCamera = useCallback(() => {
@@ -200,7 +237,7 @@ export default function App() {
     setIntelOpen((prev) => !prev);
   }, []);
 
-  // Global keyboard shortcuts (including 1–3 upgrade picks, Esc radial close, Camera Reset [R], Intel [I])
+  // Global keyboard shortcuts (Radial [Z-V], Skills [1-3], Turret [U]/[T], Draft [1-3]/Peek [Esc], Camera Reset [R], Intel [I])
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.repeat) return;
@@ -215,8 +252,17 @@ export default function App() {
         return;
       }
 
-      // Digits 1–3 pick Vampire Survivors upgrade choice while draft modal is open
+      // Draft phase shortcuts: Esc exits Peek mode; 1-3 picks upgrade when modal is visible
       if (phase === 'draft') {
+        if (draftPeekingRef.current) {
+          if (e.code === 'Escape') {
+            e.preventDefault();
+            handleSetDraftPeeking(false);
+          } else if (e.code === 'KeyR') {
+            engineRef.current?.resetCameraView();
+          }
+          return;
+        }
         if (e.code === 'Digit1' || e.code === 'Digit2' || e.code === 'Digit3') {
           const idx = Number(e.code.slice(5)) - 1;
           const choice = hudRef.current.draft?.choices[idx];
@@ -237,7 +283,6 @@ export default function App() {
         } else if (intelOpenRef.current) {
           setIntelOpen(false);
         } else if (hudRef.current.radialOpen || hudRef.current.selectedTower) {
-          // Fixes UX bug: Esc closes BOTH empty-pad and turret radial menus before pausing
           engineRef.current?.closeRadial();
         } else {
           engineRef.current?.togglePause();
@@ -248,6 +293,19 @@ export default function App() {
       if (e.code === 'KeyP') {
         e.preventDefault();
         engineRef.current?.togglePause();
+        return;
+      }
+
+      // Dedicated Z/X/C/V quick-build when empty-pad Radial is open (zero conflict with 1-3 Tactical Skills)
+      const radialTowerChoice = RADIAL_KEY_TOWER[e.code];
+      if (
+        radialTowerChoice &&
+        hudRef.current.radialOpen &&
+        !hudRef.current.selectedTower &&
+        hudRef.current.radialPadId
+      ) {
+        e.preventDefault();
+        engineRef.current?.buildFromRadial(hudRef.current.radialPadId, radialTowerChoice);
         return;
       }
 
@@ -272,7 +330,7 @@ export default function App() {
         case 'KeyF':
           engineRef.current?.toggleSpeed();
           break;
-        case 'KeyC':
+        case 'KeyB':
           engineRef.current?.cycleCameraPreset();
           break;
         case 'KeyR':
@@ -287,6 +345,13 @@ export default function App() {
         case 'KeyU':
           engineRef.current?.upgradeSelectedTower();
           break;
+        case 'KeyT':
+          if (hudRef.current.selectedTower) {
+            engineRef.current?.setSelectedTowerPriority(
+              cycleTargetPriority(hudRef.current.selectedTower.priority)
+            );
+          }
+          break;
         default:
           break;
       }
@@ -294,9 +359,10 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleStart]);
+  }, [handleStart, handleSetDraftPeeking]);
 
-  const showTacticalUi = hud.phase === 'playing' || hud.phase === 'paused';
+  const showTacticalUi =
+    hud.phase === 'playing' || hud.phase === 'paused' || (hud.phase === 'draft' && draftPeeking);
 
   return (
     <main className="relative w-screen h-screen overflow-hidden bg-[#121518]">
@@ -312,14 +378,20 @@ export default function App() {
         <TitleScreen bestScore={hud.bestScore} onStart={handleStart} />
       )}
 
-      {/* Playing & Tactical-Pause Live Battlefield Overlays + HUD */}
+      {/* Playing, Tactical-Pause & Draft-Peek Live Battlefield Overlays + Subtractive HUD */}
       {showTacticalUi && (
         <>
           <EnemyMarkersOverlay markers={overlay.markers} />
           <FloatingPopupsOverlay popups={overlay.popups} />
           <WorldAnchorsOverlay
             spawnGate={overlay.spawnGate}
+            citadel={overlay.citadel}
             radial={overlay.radial}
+            towerBadges={overlay.towerBadges}
+            hoveredEmptyPad={overlay.hoveredEmptyPad}
+            skillAim={overlay.skillAim}
+            baseHp={hud.baseHp}
+            maxBaseHp={hud.maxBaseHp}
             credits={hud.credits}
             wave={hud.wave}
             waveActive={hud.waveActive}
@@ -337,13 +409,15 @@ export default function App() {
           />
           <TacticalHud
             hud={hud}
+            citadelVisible={overlay.citadel.visible}
             intelOpen={intelOpen}
+            peeking={hud.phase === 'draft' && draftPeeking}
             onToggleIntel={handleToggleIntel}
+            onToggleAllRanges={handleToggleAllRanges}
             onSelectSkill={handleSelectSkill}
             onCancelSkill={handleCancelSkill}
             onCallNextWave={handleCallNextWave}
             onToggleSpeed={handleToggleSpeed}
-            onCycleCamera={handleCycleCamera}
             onResetCamera={handleResetCamera}
             onToggleMute={handleToggleMute}
             onTogglePause={handleTogglePause}
@@ -360,6 +434,11 @@ export default function App() {
           credits={hud.credits}
           freeRerollsRemaining={hud.freeRerollsRemaining}
           currentWave={hud.wave}
+          towerCounts={hud.towerCounts}
+          upgrades={hud.upgrades}
+          pendingDraftCount={hud.pendingDraftCount}
+          peeking={draftPeeking}
+          onSetPeeking={handleSetDraftPeeking}
           onPickUpgrade={handlePickUpgrade}
           onReroll={handleRerollDraft}
           onSkip={handleSkipDraft}

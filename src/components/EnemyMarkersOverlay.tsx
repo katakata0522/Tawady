@@ -66,9 +66,11 @@ export const EnemyMarkersOverlay = React.memo(function EnemyMarkersOverlay({
         >
           <TraitGlyph type={m.type} />
           <div
-            className={`bg-[#0e1217]/92 p-[2px] rounded-xs border border-black/85 ${
-              m.isBoss ? 'w-14' : 'w-10'
-            }`}
+            className={`bg-[#0e1217]/92 p-[2px] rounded-xs border transition-transform ${
+              m.targeted
+                ? 'border-[#fde047] ring-1 ring-[#fb923c] scale-110'
+                : 'border-black/85'
+            } ${m.isBoss ? 'w-14' : 'w-10'}`}
           >
             {m.shieldRatio > 0 && (
               <div className="h-[3px] w-full bg-[#1e293b] mb-[2px]">

@@ -1,7 +1,16 @@
 import * as THREE from 'three';
 import { BUILD_PADS, ROAD_WIDTH } from './config';
+import { mergeTransformedGeometries } from './geometryCache';
 import { MaterialLibrary, createPadStencilTexture } from './materials';
-import { RoadPath, computeGroundDistanceToRoad, groundHeightAt, sampleRoadPath } from './rules';
+import {
+  PathSample,
+  RoadPath,
+  computeGroundDistanceToRoad,
+  groundHeightAt,
+  groundHeightWithRoadDist,
+  sampleRoadPath,
+  sampleRoadPathInto,
+} from './rules';
 
 export interface PadVisual {
   padId: string;
@@ -34,6 +43,42 @@ function freezeStatic(obj: THREE.Object3D): void {
     child.updateMatrix();
     child.matrixAutoUpdate = false;
   });
+}
+
+/**
+ * Merges static sibling meshes that share the same material inside a group into a single
+ * draw call per material, preserving exact local transforms and shadow settings.
+ */
+function mergeGroupByMaterial(
+  group: THREE.Group,
+  trackGeo: <T extends THREE.BufferGeometry>(g: T) => T
+): void {
+  const byMat = new Map<THREE.Material, THREE.Mesh[]>();
+  const children = group.children.slice();
+  for (let i = 0; i < children.length; i++) {
+    const m = children[i] as THREE.Mesh;
+    if (!m.isMesh || Array.isArray(m.material)) continue;
+    let bucket = byMat.get(m.material);
+    if (!bucket) {
+      bucket = [];
+      byMat.set(m.material, bucket);
+    }
+    bucket.push(m);
+  }
+
+  for (const [mat, meshes] of byMat.entries()) {
+    if (meshes.length < 2) continue;
+    const parts: Array<{ geometry: THREE.BufferGeometry; matrix: THREE.Matrix4 }> = [];
+    for (let i = 0; i < meshes.length; i++) {
+      const m = meshes[i];
+      m.updateMatrix();
+      parts.push({ geometry: m.geometry, matrix: m.matrix.clone() });
+      group.remove(m);
+    }
+    const mergedGeo = trackGeo(mergeTransformedGeometries(parts));
+    const mergedMesh = new THREE.Mesh(mergedGeo, mat);
+    group.add(mergedMesh);
+  }
 }
 
 /**
@@ -72,13 +117,19 @@ export function buildCanyonWorld(
   const colorArr = new Float32Array(posAttr.count * 3);
   const tmpColor = new THREE.Color();
 
+  const roadMinX = path.minX - 6.0;
+  const roadMaxX = path.maxX + 6.0;
+  const roadMinZ = path.minZ - 6.0;
+  const roadMaxZ = path.maxZ + 6.0;
+
   for (let i = 0; i < posAttr.count; i++) {
     const x = posAttr.getX(i);
     const z = posAttr.getZ(i);
-    const y = groundHeightAt(x, z, path);
+    const inRoadAabb = x >= roadMinX && x <= roadMaxX && z >= roadMinZ && z <= roadMaxZ;
+    const roadDist = inRoadAabb ? computeGroundDistanceToRoad(x, z, path) : Infinity;
+    const y = groundHeightWithRoadDist(x, z, roadDist);
     posAttr.setY(i, y);
 
-    const roadDist = computeGroundDistanceToRoad(x, z, path);
     if (y > 2.2) {
       const cliffT = Math.min(1, (y - 2.2) / 10);
       tmpColor.setRGB(0.92 + cliffT * 0.08, 0.78 + cliffT * 0.05, 0.66 - cliffT * 0.08);
@@ -112,9 +163,18 @@ export function buildCanyonWorld(
   const halfW = ROAD_WIDTH * 0.5;
   const curbOuter = halfW + 0.54;
 
+  const scratchRoadSample: PathSample = {
+    x: 0,
+    z: 0,
+    tx: 0,
+    tz: 1,
+    nx: -1,
+    nz: 0,
+    heading: 0,
+  };
   for (let i = 0; i <= roadSamples; i++) {
     const dist = (i / roadSamples) * path.totalLength;
-    const s = sampleRoadPath(path, dist);
+    const s = sampleRoadPathInto(path, dist, scratchRoadSample);
     const yRoad = 0.095;
     const lx = s.x - s.nx * halfW;
     const lz = s.z - s.nz * halfW;
@@ -188,7 +248,7 @@ export function buildCanyonWorld(
   const dummy = new THREE.Object3D();
   let dashIdx = 0;
   for (let d = 2.5; d < path.totalLength - 2.5 && dashIdx < dashCount; d += dashStep) {
-    const s = sampleRoadPath(path, d);
+    const s = sampleRoadPathInto(path, d, scratchRoadSample);
     dummy.position.set(s.x, 0.118, s.z);
     dummy.rotation.set(0, s.heading, 0);
     dummy.scale.set(1, 1, 1);
@@ -210,7 +270,7 @@ export function buildCanyonWorld(
   const capInst = new THREE.InstancedMesh(capGeo, mats.beaconAmber, Math.max(1, postCount));
   let pIdx = 0;
   for (let d = 5; d < path.totalLength - 5 && pIdx + 1 < postCount; d += postStep) {
-    const s = sampleRoadPath(path, d);
+    const s = sampleRoadPathInto(path, d, scratchRoadSample);
     for (const side of [-1, 1]) {
       const px = s.x + s.nx * side * (curbOuter + 0.28);
       const pz = s.z + s.nz * side * (curbOuter + 0.28);
@@ -292,6 +352,7 @@ export function buildCanyonWorld(
     b1,
     b2
   );
+  mergeGroupByMaterial(spawnGate, trackGeo);
   enableShadows(spawnGate, true, true);
   freezeStatic(spawnGate);
   worldRoot.add(spawnGate);
@@ -362,6 +423,7 @@ export function buildCanyonWorld(
     mastSpire,
     spireBeacon
   );
+  mergeGroupByMaterial(citadelStatic, trackGeo);
   enableShadows(citadelStatic, true, true);
   freezeStatic(citadelStatic);
 
@@ -448,6 +510,7 @@ export function buildCanyonWorld(
     );
     const plate = new THREE.Mesh(padPlateGeo, plateMat);
     plate.position.y = 0.04;
+    plate.rotation.y = Math.PI / 2;
     plate.receiveShadow = true;
 
     const rimMaterial = trackMat(
@@ -499,7 +562,7 @@ export function buildCanyonWorld(
   }
   rockGeo.computeVertexNormals();
 
-  const rockCoords: Array<{ x: number; z: number; s: number; ry: number }> = [];
+  const rockCoords: Array<{ x: number; z: number; roadDist: number; s: number; ry: number }> = [];
   let seed = 9001;
   const rand = () => {
     seed = (seed * 16807) % 2147483647;
@@ -511,16 +574,17 @@ export function buildCanyonWorld(
     const radius = 24 + rand() * 48;
     const x = Math.cos(angle) * radius * 1.15;
     const z = Math.sin(angle) * radius * 0.92;
-    if (computeGroundDistanceToRoad(x, z, path) < 5.6) continue;
+    const roadDist = computeGroundDistanceToRoad(x, z, path);
+    if (roadDist < 5.6) continue;
     let nearPad = false;
     for (const p of BUILD_PADS) {
-      if (Math.hypot(x - p.x, z - p.z) < 4.9) {
+      if (Math.hypot(x - p.x, z - p.z) < 6.8) {
         nearPad = true;
         break;
       }
     }
     if (nearPad || Math.hypot(x - (endSample.x + 2.8), z - endSample.z) < 9.8) continue;
-    rockCoords.push({ x, z, s: 0.75 + rand() * 2.65, ry: rand() * Math.PI * 2 });
+    rockCoords.push({ x, z, roadDist, s: 0.75 + rand() * 2.65, ry: rand() * Math.PI * 2 });
   }
 
   const rockInst = new THREE.InstancedMesh(rockGeo, mats.rock, rockCoords.length);
@@ -528,7 +592,7 @@ export function buildCanyonWorld(
   rockInst.receiveShadow = true;
   const tint = new THREE.Color();
   rockCoords.forEach((rc, idx) => {
-    const y = groundHeightAt(rc.x, rc.z, path);
+    const y = groundHeightWithRoadDist(rc.x, rc.z, rc.roadDist);
     dummy.position.set(rc.x, y + rc.s * 0.28, rc.z);
     dummy.rotation.set((rand() - 0.5) * 0.22, rc.ry, (rand() - 0.5) * 0.22);
     dummy.scale.set(
@@ -548,13 +612,14 @@ export function buildCanyonWorld(
   worldRoot.add(rockInst);
 
   // 7. Instanced 3-Tier Arid Highland Pine Trees
-  const treeCoords: Array<{ x: number; z: number; s: number; ry: number; tilt: number }> = [];
+  const treeCoords: Array<{ x: number; z: number; roadDist: number; s: number; ry: number; tilt: number }> = [];
   for (let i = 0; i < 66; i++) {
     const angle = rand() * Math.PI * 2;
     const radius = 18 + rand() * 38;
     const x = Math.cos(angle) * radius * 1.1;
     const z = Math.sin(angle) * radius * 0.88;
-    if (computeGroundDistanceToRoad(x, z, path) < 5.5) continue;
+    const roadDist = computeGroundDistanceToRoad(x, z, path);
+    if (roadDist < 5.5) continue;
     let blocked = false;
     for (const p of BUILD_PADS) {
       if (Math.hypot(x - p.x, z - p.z) < 4.6) {
@@ -572,6 +637,7 @@ export function buildCanyonWorld(
     treeCoords.push({
       x,
       z,
+      roadDist,
       s: 0.78 + rand() * 0.58,
       ry: rand() * Math.PI * 2,
       tilt: (rand() - 0.5) * 0.09,
@@ -593,7 +659,7 @@ export function buildCanyonWorld(
   });
 
   treeCoords.forEach((tc, idx) => {
-    const y = groundHeightAt(tc.x, tc.z, path);
+    const y = groundHeightWithRoadDist(tc.x, tc.z, tc.roadDist);
     dummy.rotation.set(tc.tilt, tc.ry, tc.tilt * 0.7);
     dummy.scale.set(tc.s, tc.s, tc.s);
 

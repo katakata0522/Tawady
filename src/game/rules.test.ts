@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BUILD_PADS, ROAD_WIDTH, STARTING_CREDITS, TOWER_BLUEPRINTS, WAVES } from './config';
 import {
+  DamageResult,
   applyAegisAura,
   applyDamageToEnemy,
+  applyDamageToEnemyInto,
   applySlowToEnemy,
   buildRoadPath,
   calculateEarlyCallBonus,
@@ -13,6 +15,8 @@ import {
   computeGroundDistanceToRoad,
   createEnemyUnit,
   getEffectiveEnemySpeed,
+  getEffectiveStatsForTier,
+  getEffectiveStatsInto,
   getEffectiveTowerStats,
   getNextLevelEffectiveTowerStats,
   getSellValue,
@@ -20,10 +24,12 @@ import {
   getUpgradeCost,
   getWaveComposition,
   groundHeightAt,
+  groundHeightWithRoadDist,
   sampleRoadPath,
   selectTowerTarget,
 } from './rules';
-import { PlacedTower, TowerType } from './types';
+import { PlacedTower, TowerLevelStats, TowerType, WorldOverlayState } from './types';
+import { isOverlayStateEqual } from './worldOverlayProjector';
 
 function makeTower(overrides: Partial<PlacedTower> = {}): PlacedTower {
   return {
@@ -49,7 +55,7 @@ function makeTower(overrides: Partial<PlacedTower> = {}): PlacedTower {
   };
 }
 
-test('road spline path has positive length and monotonic sampling', () => {
+test('road spline path has positive length, monotonic sampling, and tight AABB bounds', () => {
   const path = buildRoadPath();
   assert.ok(path.totalLength > 80);
   const start = sampleRoadPath(path, 0);
@@ -57,6 +63,12 @@ test('road spline path has positive length and monotonic sampling', () => {
   const end = sampleRoadPath(path, path.totalLength);
   assert.ok(Math.hypot(mid.x - start.x, mid.z - start.z) > 10);
   assert.ok(Math.hypot(end.x - start.x, end.z - start.z) > 30);
+
+  assert.ok(path.minX < path.maxX && path.minZ < path.maxZ);
+  for (const pt of path.points) {
+    assert.ok(pt.x >= path.minX && pt.x <= path.maxX);
+    assert.ok(pt.z >= path.minZ && pt.z <= path.maxZ);
+  }
 });
 
 test('all 12 tactical build pads remain clear of the road centerline', () => {
@@ -176,3 +188,117 @@ test('economy, victory/defeat, terrain elevation, and wave intel behave consiste
     assert.ok(getTowerStats(t, 3).range > getTowerStats(t, 1).range);
   }
 });
+
+test('zero-allocation stats/damage/terrain helpers and wave cache match reference outputs identically', () => {
+  const upgrades = {
+    tungsten_rounds: 2,
+    autoloader: 2,
+    long_range_optics: 1,
+    vulcan_barrage: 1,
+    incendiary_cluster: 2,
+    railgun_overcharge: 1,
+    cryo_core: 2,
+  };
+  const scratchStats: TowerLevelStats = {
+    damage: 0,
+    range: 0,
+    fireRate: 0,
+    splashRadius: 0,
+    armorPierce: 0,
+    slowFactor: 0,
+    slowDuration: 0,
+    upgradeCost: 0,
+  };
+
+  for (const type of ['vulcan', 'howitzer', 'railgun', 'cryo'] as TowerType[]) {
+    for (const level of [1, 2, 3] as const) {
+      for (const overdrive of [false, true]) {
+        const ref = getEffectiveStatsForTier(type, level, upgrades, overdrive);
+        const into = getEffectiveStatsInto(type, level, upgrades, overdrive, scratchStats);
+        assert.equal(into, scratchStats);
+        assert.deepEqual(into, ref);
+      }
+    }
+  }
+
+  const path = buildRoadPath();
+  const a1 = createEnemyUnit('a1', 'aegis', 2, path, 0);
+  const a2 = createEnemyUnit('a2', 'aegis', 2, path, 0);
+  const scratchDamage: DamageResult = {
+    dealtShield: 0,
+    dealtHp: 0,
+    totalDealt: 0,
+    mitigated: false,
+    killed: false,
+  };
+  const refHit = applyDamageToEnemy(a1, 140, 0.35, 1.1, 1.5);
+  const intoHit = applyDamageToEnemyInto(a2, 140, 0.35, 1.1, 1.5, scratchDamage);
+  assert.equal(intoHit, scratchDamage);
+  assert.deepEqual(intoHit, refHit);
+  assert.equal(a2.hp, a1.hp);
+  assert.equal(a2.shield, a1.shield);
+
+  for (const [x, z] of [
+    [0, 0],
+    [-24, -18],
+    [27.8, 17.0],
+    [48, -32],
+  ]) {
+    const roadDist = computeGroundDistanceToRoad(x, z, path);
+    assert.equal(groundHeightWithRoadDist(x, z, roadDist), groundHeightAt(x, z, path));
+  }
+
+  assert.equal(getWaveComposition(0), getWaveComposition(0));
+});
+
+test('isOverlayStateEqual skips identical frames and detects coordinate or state changes', () => {
+  const makeState = (): WorldOverlayState => ({
+    markers: [
+      {
+        id: 'e1',
+        type: 'apc',
+        screenX: 400,
+        screenY: 300,
+        hpRatio: 0.75,
+        shieldRatio: 0,
+        isBoss: false,
+        slowed: false,
+        burning: false,
+        targeted: false,
+      },
+    ],
+    popups: [],
+    spawnGate: { visible: true, screenX: 200, screenY: 160 },
+    citadel: { visible: true, screenX: 1180, screenY: 620 },
+    radial: null,
+    towerBadges: [
+      { id: 'tw-1', padId: 'D1', level: 1, canUpgrade: true, screenX: 500, screenY: 600 },
+    ],
+    hoveredEmptyPad: null,
+    skillAim: null,
+  });
+
+  const a = makeState();
+  const b = makeState();
+  assert.equal(isOverlayStateEqual(a, b), true);
+
+  b.citadel.screenX = 1181;
+  assert.equal(isOverlayStateEqual(a, b), false);
+
+  const c = makeState();
+  c.markers[0].targeted = true;
+  assert.equal(isOverlayStateEqual(a, c), false);
+
+  const d = makeState();
+  d.radial = { kind: 'emptyPad', padId: 'D1', screenX: 460, screenY: 678 };
+  assert.equal(isOverlayStateEqual(a, d), false);
+
+  const e = makeState();
+  e.towerBadges[0].level = 2;
+  assert.equal(isOverlayStateEqual(a, e), false);
+
+  const f = makeState();
+  f.towerBadges[0].canUpgrade = false;
+  assert.equal(isOverlayStateEqual(a, f), false);
+});
+

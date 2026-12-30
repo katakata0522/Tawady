@@ -57,6 +57,11 @@ const MAX_SHELL_INSTANCES = 24;
 const MAX_SCORCH_INSTANCES = 24;
 const MAX_BURN_ZONE_INSTANCES = 12;
 const ROUTE_CHEVRON_COUNT = 18;
+const AIRSTRIKE_OFFSETS: ReadonlyArray<readonly [number, number]> = [
+  [0, 0],
+  [-0.42, -0.28],
+  [0.42, 0.28],
+];
 
 function createChevronGeometry(): THREE.BufferGeometry {
   // Crisp military arrow chevron pointing along +Z after rotating flat into XZ plane
@@ -105,6 +110,7 @@ export class VfxSystem {
   // Animated 3D Route Flow Chevrons along convoy road
   private chevronMesh: THREE.InstancedMesh;
   private chevronMat: THREE.MeshBasicMaterial;
+  private routeGuideInitialized = false;
   private readonly scratchSample: PathSample = {
     x: 0,
     z: 0,
@@ -175,6 +181,7 @@ export class VfxSystem {
     }
     this.particleMesh.instanceMatrix.needsUpdate = true;
     if (this.particleMesh.instanceColor) this.particleMesh.instanceColor.needsUpdate = true;
+    this.particleMesh.visible = false;
     this.scene.add(this.particleMesh);
 
     // 2. Instanced Projectiles
@@ -191,10 +198,12 @@ export class VfxSystem {
     this.bulletMesh = new THREE.InstancedMesh(bulletGeo, this.bulletMat, MAX_BULLET_INSTANCES);
     this.bulletMesh.frustumCulled = false;
     this.bulletMesh.count = 0;
+    this.bulletMesh.visible = false;
 
     this.shellMesh = new THREE.InstancedMesh(shellGeo, this.shellMat, MAX_SHELL_INSTANCES);
     this.shellMesh.frustumCulled = false;
     this.shellMesh.count = 0;
+    this.shellMesh.visible = false;
     this.scene.add(this.bulletMesh, this.shellMesh);
 
     // 3. Animated 3D Route Flow Chevrons
@@ -212,6 +221,7 @@ export class VfxSystem {
     this.burnZoneMesh.frustumCulled = false;
     this.burnZoneMesh.renderOrder = 5;
     this.burnZoneMesh.count = 0;
+    this.burnZoneMesh.visible = false;
     this.scene.add(this.burnZoneMesh);
 
     // 5. Pooled Railgun Beams (12 slots)
@@ -294,6 +304,7 @@ export class VfxSystem {
     this.scorchMesh.frustumCulled = false;
     this.scorchMesh.renderOrder = 3;
     this.scorchMesh.count = 0;
+    this.scorchMesh.visible = false;
     for (let i = 0; i < MAX_SCORCH_INSTANCES; i++) {
       this.scorchMesh.setMatrixAt(i, _mat4);
     }
@@ -374,7 +385,10 @@ export class VfxSystem {
       p.gravity = gravity;
       this.particleMesh.setColorAt(idx, _tmpColor);
     }
-    this.particleColorDirty = true;
+    if (count > 0) {
+      this.particleMesh.visible = true;
+      this.particleColorDirty = true;
+    }
   }
 
   public spawnRailBeam(
@@ -430,14 +444,9 @@ export class VfxSystem {
   }
 
   public spawnAirstrike(x: number, z: number, radius: number): void {
-    const offsets = [
-      [0, 0],
-      [-radius * 0.42, -radius * 0.28],
-      [radius * 0.42, radius * 0.28],
-    ];
-    for (let i = 0; i < offsets.length; i++) {
-      const bx = x + offsets[i][0];
-      const bz = z + offsets[i][1];
+    for (let i = 0; i < AIRSTRIKE_OFFSETS.length; i++) {
+      const bx = x + AIRSTRIKE_OFFSETS[i][0] * radius;
+      const bz = z + AIRSTRIKE_OFFSETS[i][1] * radius;
       this.spawnScorch(bx, bz, radius * 0.48);
       this.spawnShockwave(bx, 0.24, bz, radius * (i === 0 ? 1.0 : 0.72), 0xf97316, 0.44 + i * 0.08);
       this.spawnBurst(bx, 0.8, bz, 0xfb923c, 16, 8.2, 0.52, 12);
@@ -451,13 +460,6 @@ export class VfxSystem {
     this.spawnShockwave(x, 0.34, z, radius * 0.72, 0xe0f2fe, 0.32);
     this.spawnBurst(x, 0.9, z, 0x7dd3fc, 22, 6.8, 0.45, 3);
     this.triggerFlash(x, 1.4, z, 0x38bdf8, 9.0, 0.18);
-  }
-
-  public spawnCryoBomb(x: number, z: number, radius: number): void {
-    this.spawnShockwave(x, 0.26, z, radius, 0x60a5fa, 0.52);
-    this.spawnShockwave(x, 0.32, z, radius * 0.65, 0xbae6fd, 0.38);
-    this.spawnBurst(x, 0.9, z, 0x93c5fd, 24, 6.0, 0.58, 4);
-    this.triggerFlash(x, 1.4, z, 0x60a5fa, 8.5, 0.18);
   }
 
   public spawnShockwave(
@@ -493,6 +495,7 @@ export class VfxSystem {
     _scale.set(radius, 1, radius);
     _mat4.compose(_pos, _quat, _scale);
     this.scorchMesh.setMatrixAt(idx, _mat4);
+    this.scorchMesh.visible = true;
     this.scorchMesh.instanceMatrix.needsUpdate = true;
   }
 
@@ -500,9 +503,18 @@ export class VfxSystem {
    * Animates glowing tactical route chevrons gliding from NW Spawn Gate to SE Command Citadel.
    * Bright in planning phase so enemy route is instantly readable; calmer during active combat.
    */
-  public updateRouteGuide(roadPath: RoadPath, totalTime: number, waveActive: boolean): void {
+  public updateRouteGuide(
+    roadPath: RoadPath,
+    totalTime: number,
+    waveActive: boolean,
+    paused = false
+  ): void {
     const targetOpacity = waveActive ? 0.24 : 0.74;
+    if (paused && this.routeGuideInitialized && Math.abs(targetOpacity - this.chevronMat.opacity) < 0.002) {
+      return;
+    }
     this.chevronMat.opacity += (targetOpacity - this.chevronMat.opacity) * 0.12;
+    this.routeGuideInitialized = true;
 
     const spacing = roadPath.totalLength / ROUTE_CHEVRON_COUNT;
     const travelOffset = (totalTime * (waveActive ? 4.2 : 6.4)) % spacing;
@@ -533,6 +545,14 @@ export class VfxSystem {
    */
   public syncBurnZones(zones: readonly BurnZone[], totalTime: number): void {
     const count = Math.min(MAX_BURN_ZONE_INSTANCES, zones.length);
+    if (count === 0) {
+      if (this.burnZoneMesh.count > 0) {
+        this.burnZoneMesh.count = 0;
+        this.burnZoneMesh.visible = false;
+      }
+      return;
+    }
+
     for (let i = 0; i < count; i++) {
       const z = zones[i];
       const fade = Math.min(1, z.remaining / 0.8);
@@ -544,16 +564,27 @@ export class VfxSystem {
       _mat4.compose(_pos, _quat, _scale);
       this.burnZoneMesh.setMatrixAt(i, _mat4);
     }
-    if (count !== this.burnZoneMesh.count || count > 0) {
-      this.burnZoneMesh.count = count;
-      this.burnZoneMesh.instanceMatrix.needsUpdate = true;
-    }
+    this.burnZoneMesh.count = count;
+    this.burnZoneMesh.visible = true;
+    this.burnZoneMesh.instanceMatrix.needsUpdate = true;
   }
 
   /**
-   * Syncs active simulation bullets & shells into 2 InstancedMesh buffers (2 draw calls total).
+   * Syncs active simulation bullets & shells into 2 InstancedMesh buffers (0 draw calls when idle).
    */
-  public syncProjectiles(projectiles: readonly SimProjectile[]): void {
+  public syncProjectiles(projectiles: readonly SimProjectile[], activeCount?: number): void {
+    if (activeCount === 0) {
+      if (this.bulletMesh.count > 0) {
+        this.bulletMesh.count = 0;
+        this.bulletMesh.visible = false;
+      }
+      if (this.shellMesh.count > 0) {
+        this.shellMesh.count = 0;
+        this.shellMesh.visible = false;
+      }
+      return;
+    }
+
     let bulletCount = 0;
     let shellCount = 0;
 
@@ -586,11 +617,13 @@ export class VfxSystem {
 
     if (bulletCount !== this.bulletMesh.count || bulletCount > 0) {
       this.bulletMesh.count = bulletCount;
-      this.bulletMesh.instanceMatrix.needsUpdate = true;
+      this.bulletMesh.visible = bulletCount > 0;
+      if (bulletCount > 0) this.bulletMesh.instanceMatrix.needsUpdate = true;
     }
     if (shellCount !== this.shellMesh.count || shellCount > 0) {
       this.shellMesh.count = shellCount;
-      this.shellMesh.instanceMatrix.needsUpdate = true;
+      this.shellMesh.visible = shellCount > 0;
+      if (shellCount > 0) this.shellMesh.instanceMatrix.needsUpdate = true;
     }
   }
 
@@ -686,6 +719,9 @@ export class VfxSystem {
         this.particleMesh.setMatrixAt(i, _mat4);
       }
       this.particleMesh.instanceMatrix.needsUpdate = true;
+      if (this.activeParticleCount === 0) {
+        this.particleMesh.visible = false;
+      }
     }
 
     if (this.particleColorDirty && this.particleMesh.instanceColor) {
@@ -711,11 +747,11 @@ export class VfxSystem {
 
   public clearCombat(): void {
     this.bulletMesh.count = 0;
-    this.bulletMesh.instanceMatrix.needsUpdate = true;
+    this.bulletMesh.visible = false;
     this.shellMesh.count = 0;
-    this.shellMesh.instanceMatrix.needsUpdate = true;
+    this.shellMesh.visible = false;
     this.burnZoneMesh.count = 0;
-    this.burnZoneMesh.instanceMatrix.needsUpdate = true;
+    this.burnZoneMesh.visible = false;
 
     for (let i = 0; i < this.railBeams.length; i++) {
       this.railBeams[i].active = false;
@@ -737,8 +773,8 @@ export class VfxSystem {
     this.activeRingCount = 0;
 
     this.scorchMesh.count = 0;
+    this.scorchMesh.visible = false;
     this.scorchCursor = 0;
-    this.scorchMesh.instanceMatrix.needsUpdate = true;
 
     _mat4.makeScale(0, 0, 0);
     for (let i = 0; i < this.particleCount; i++) {
@@ -746,6 +782,7 @@ export class VfxSystem {
       this.particleMesh.setMatrixAt(i, _mat4);
     }
     this.activeParticleCount = 0;
+    this.particleMesh.visible = false;
     this.particleMesh.instanceMatrix.needsUpdate = true;
 
     this.flashTimer = 0;

@@ -6,7 +6,10 @@ interface TitleScreenProps {
   onStart: () => void;
 }
 
-export function TitleScreen({ bestScore, onStart }: TitleScreenProps) {
+export const TitleScreen = React.memo(function TitleScreen({
+  bestScore,
+  onStart,
+}: TitleScreenProps) {
   return (
     <div
       className="fixed inset-0 z-20 flex flex-col justify-between pointer-events-none"
@@ -17,7 +20,7 @@ export function TitleScreen({ bestScore, onStart }: TitleScreenProps) {
     >
       {/* Left-third negative-space title lockup over live 3D canyon tour */}
       <div className="flex-1 flex items-center px-6 sm:px-12 lg:px-16">
-        <div className="max-w-md pointer-events-auto">
+        <div className="max-w-lg pointer-events-auto">
           <div className="flex items-center gap-4 mb-5">
             <BastionEmblemSvg className="w-16 h-16 shrink-0 drop-shadow-[0_6px_18px_rgba(0,0,0,0.65)]" />
             <div>
@@ -35,8 +38,13 @@ export function TitleScreen({ bestScore, onStart }: TitleScreenProps) {
 
           <div className="w-20 h-[2px] bg-[#d6a447]/80 mb-4" aria-hidden="true" />
 
-          <p className="text-sm sm:text-base text-[#d5dee7] leading-relaxed mb-7 max-w-sm drop-shadow-[0_1px_6px_rgba(0,0,0,0.75)]">
-            砲塔配備とレベルアップ3択強化・戦術支援を組み合わせ、10波の敵機甲部隊から渓谷司令部を守り抜け。
+          <p
+            className="text-sm sm:text-base text-[#dbe4ed] leading-relaxed mb-7 max-w-md drop-shadow-[0_1px_6px_rgba(0,0,0,0.8)]"
+            style={{ textWrap: 'balance' }}
+          >
+            砲塔配備・3択強化・戦術支援を組み合わせ、
+            <br />
+            10波の敵機甲部隊から渓谷司令部を守り抜け。
           </p>
 
           <div className="flex flex-wrap items-center gap-5">
@@ -59,10 +67,17 @@ export function TitleScreen({ bestScore, onStart }: TitleScreenProps) {
         </div>
       </div>
 
-      {/* Single flat borderless inline control hint at bottom safe margin */}
-      <div className="px-6 sm:px-12 pb-5 text-xs text-[#cbd5e1]/85 tracking-wide">
-        パッドをクリック 砲塔配備・強化 · 1–3 戦術支援 · Space ウェーブ出撃 · P 戦術ポーズ · R 視点リセット · F 1x/2x/3x
+      {/* Single flat borderless inline control hint over subtle bottom contrast scrim */}
+      <div
+        className="px-6 sm:px-12 pt-8 pb-5 text-xs text-[#e2e8f0] tracking-wide"
+        style={{
+          background:
+            'linear-gradient(to top, rgba(10, 13, 17, 0.78) 0%, rgba(10, 13, 17, 0.35) 58%, rgba(10, 13, 17, 0) 100%)',
+          textShadow: '0 1px 4px rgba(0, 0, 0, 0.9)',
+        }}
+      >
+        パッドをクリック 砲塔配備・強化（Z–V 即配備） · 1–3 戦術支援 · Space 出撃 · Alt 全射程 · P ポーズ · R 視点リセット · F 倍速
       </div>
     </div>
   );
-}
+});

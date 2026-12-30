@@ -7,17 +7,18 @@ import {
   WAVE_PREP_DURATION,
 } from './config';
 import {
+  DamageResult,
   PathSample,
   RoadPath,
   applyAegisAura,
-  applyDamageToEnemy,
+  applyDamageToEnemyInto,
   applySlowToEnemy,
   calculateEarlyCallBonus,
   canAffordBuild,
   checkVictoryOrDefeat,
   createEnemyUnit,
   getEffectiveEnemySpeed,
-  getEffectiveTowerStats,
+  getEffectiveStatsInto,
   getSellValue,
   getUpgradeCost,
   sampleRoadPathInto,
@@ -34,6 +35,7 @@ import {
   TacticalSkillId,
   TacticalSkillState,
   TargetPriority,
+  TowerLevelStats,
   TowerType,
   UpgradeId,
   UpgradeLevels,
@@ -182,8 +184,19 @@ export class GameSimulation {
   private nextId = 1;
   private bulletCursor = 0;
   private shellCursor = 0;
+  private activeProjectileCount = 0;
   private burnTickAccum = 0;
   private pendingWavePostDraft = false;
+  private cachedUpgrades: UpgradeLevels = {};
+  private cachedTowerCounts: Record<TowerType, number> = {
+    vulcan: 0,
+    howitzer: 0,
+    railgun: 0,
+    cryo: 0,
+  };
+  private towerCountsDirty = true;
+  private cachedMvpTower: MvpTowerSummary | null = null;
+  private mvpDirty = true;
 
   private readonly scratchSample: PathSample = {
     x: 0,
@@ -195,6 +208,23 @@ export class GameSimulation {
     heading: 0,
   };
   private readonly scratchMuzzle: MuzzlePos = { x: 0, y: 0, z: 0 };
+  private readonly scratchStats: TowerLevelStats = {
+    damage: 0,
+    range: 0,
+    fireRate: 0,
+    splashRadius: 0,
+    slowFactor: 0,
+    slowDuration: 0,
+    armorPierce: 0,
+    upgradeCost: 0,
+  };
+  private readonly scratchDamage: DamageResult = {
+    dealtShield: 0,
+    dealtHp: 0,
+    totalDealt: 0,
+    mitigated: false,
+    killed: false,
+  };
 
   constructor(roadPath: RoadPath, events: SimulationEvents = {}) {
     this.roadPath = roadPath;
@@ -233,6 +263,7 @@ export class GameSimulation {
     this.xp = 0;
     this.xpToNext = getXpRequiredForLevel(1);
     this.upgrades = {};
+    this.cachedUpgrades = {};
     this.freeRerollsRemaining = 1;
     this.overdriveTimer = 0;
     this.orbitalCooldown = 0;
@@ -250,23 +281,72 @@ export class GameSimulation {
   }
 
   public getSkillState(id: TacticalSkillId): TacticalSkillState {
-    return this.skills.find((s) => s.id === id) ?? this.skills[0];
+    for (let i = 0; i < this.skills.length; i++) {
+      if (this.skills[i].id === id) return this.skills[i];
+    }
+    return this.skills[0];
+  }
+
+  public hasActiveSkillCooldowns(): boolean {
+    for (let i = 0; i < this.skills.length; i++) {
+      if (this.skills[i].cooldownRemaining > 0) return true;
+    }
+    return false;
+  }
+
+  public getUpgradesSnapshot(): UpgradeLevels {
+    return this.cachedUpgrades;
+  }
+
+  public getActiveProjectileCount(): number {
+    return this.activeProjectileCount;
+  }
+
+  public getTowerCounts(): Record<TowerType, number> {
+    if (!this.towerCountsDirty) return this.cachedTowerCounts;
+    const counts: Record<TowerType, number> = {
+      vulcan: 0,
+      howitzer: 0,
+      railgun: 0,
+      cryo: 0,
+    };
+    for (const tw of this.towers.values()) {
+      counts[tw.type]++;
+    }
+    this.cachedTowerCounts = counts;
+    this.towerCountsDirty = false;
+    return counts;
+  }
+
+  public getPendingDraftCount(): number {
+    return this.pendingWavePostDraft ? 1 : 0;
   }
 
   public getMvpTower(): MvpTowerSummary | null {
+    if (!this.mvpDirty) return this.cachedMvpTower;
     let best: PlacedTower | null = null;
     for (const tw of this.towers.values()) {
       if (!best || tw.totalDamage > best.totalDamage) {
         best = tw;
       }
     }
-    if (!best || best.totalDamage <= 0) return null;
-    return {
-      type: best.type,
-      level: best.level,
-      kills: best.kills,
-      totalDamage: Math.round(best.totalDamage),
-    };
+    this.cachedMvpTower =
+      !best || best.totalDamage <= 0
+        ? null
+        : {
+            type: best.type,
+            level: best.level,
+            kills: best.kills,
+            totalDamage: Math.round(best.totalDamage),
+          };
+    this.mvpDirty = false;
+    return this.cachedMvpTower;
+  }
+
+  private recordTowerDamage(tower: PlacedTower | undefined, amount: number): void {
+    if (!tower || amount <= 0) return;
+    tower.totalDamage += amount;
+    this.mvpDirty = true;
   }
 
   public reset(): void {
@@ -283,6 +363,9 @@ export class GameSimulation {
       this.projectiles[i].active = false;
       this.projectiles[i].targetId = null;
     }
+    this.activeProjectileCount = 0;
+    this.towerCountsDirty = true;
+    this.mvpDirty = true;
 
     this.credits = STARTING_CREDITS;
     this.maxBaseHp = MAX_BASE_HP;
@@ -342,6 +425,8 @@ export class GameSimulation {
 
     this.towers.set(id, tower);
     this.padToTowerId.set(padId, id);
+    this.towerCountsDirty = true;
+    this.mvpDirty = true;
     this.events.onTowerBuilt?.(tower);
     this.events.onStateChanged?.();
     return tower;
@@ -360,6 +445,7 @@ export class GameSimulation {
     this.credits -= cost;
     tower.totalInvested += cost;
     tower.level = (tower.level + 1) as 2 | 3;
+    this.mvpDirty = true;
     this.events.onTowerUpgraded?.(tower);
     this.events.onStateChanged?.();
     return tower;
@@ -373,6 +459,8 @@ export class GameSimulation {
     this.credits += refund;
     this.towers.delete(tower.id);
     this.padToTowerId.delete(tower.padId);
+    this.towerCountsDirty = true;
+    this.mvpDirty = true;
 
     this.events.onTowerSold?.(tower, refund);
     this.events.onStateChanged?.();
@@ -455,18 +543,20 @@ export class GameSimulation {
 
       if (skillId === 'airstrike') {
         const strikeDmg = Math.round(145 * skillPowerMult);
+        const shieldMult = this.shieldDamageMultiplier();
         for (let i = 0; i < this.enemies.length; i++) {
           const e = this.enemies[i];
           if (!e.alive || e.koTimer > 0) continue;
           const dx = e.x - gx;
           const dz = e.z - gz;
           if (dx * dx + dz * dz <= rSq) {
-            const res = applyDamageToEnemy(
+            const res = applyDamageToEnemyInto(
               e,
               strikeDmg,
               0.6,
               this.damageMultiplierFor(e),
-              this.shieldDamageMultiplier()
+              shieldMult,
+              this.scratchDamage
             );
             this.emitDamagePopup(e, res.totalDealt, 'blast', res.mitigated);
             if (res.killed) this.handleEnemyKilled(e);
@@ -488,7 +578,14 @@ export class GameSimulation {
             const stripped = e.shield;
             e.shield = 0;
             applySlowToEnemy(e, 0.65, empSlowDur);
-            const res = applyDamageToEnemy(e, empDmg, 1.0, this.damageMultiplierFor(e), 1);
+            const res = applyDamageToEnemyInto(
+              e,
+              empDmg,
+              1.0,
+              this.damageMultiplierFor(e),
+              1,
+              this.scratchDamage
+            );
             this.emitDamagePopup(e, stripped + res.totalDealt, 'cryo', false);
             if (res.killed) this.handleEnemyKilled(e);
           }
@@ -510,8 +607,19 @@ export class GameSimulation {
     return true;
   }
 
+  private getDraftWeightContext() {
+    return {
+      towerCounts: this.getTowerCounts(),
+      baseHpRatio: this.baseHp / Math.max(1, this.maxBaseHp),
+    };
+  }
+
   private openUpgradeDraft(source: 'levelup' | 'wave', waveNum: number): void {
-    const choices = generateUpgradeChoices(this.upgrades, Math.max(1, waveNum));
+    const choices = generateUpgradeChoices(
+      this.upgrades,
+      Math.max(1, waveNum),
+      this.getDraftWeightContext()
+    );
     if (choices.length === 0) {
       // All upgrades maxed -> award bonus credits instead
       this.credits += SKIP_DRAFT_BONUS;
@@ -543,7 +651,11 @@ export class GameSimulation {
       this.credits -= cost;
     }
     this.draft.rerollsUsed += 1;
-    this.draft.choices = generateUpgradeChoices(this.upgrades, Math.max(1, this.draft.waveNumber));
+    this.draft.choices = generateUpgradeChoices(
+      this.upgrades,
+      Math.max(1, this.draft.waveNumber),
+      this.getDraftWeightContext()
+    );
     this.events.onStateChanged?.();
     return true;
   }
@@ -567,6 +679,7 @@ export class GameSimulation {
     const def = UPGRADE_CATALOG[upgradeId];
     const nextLv = Math.min(def.maxLevel, offer.nextLevel);
     this.upgrades[upgradeId] = nextLv;
+    this.cachedUpgrades = { ...this.upgrades };
 
     // Immediate side effects of specific upgrades
     if (upgradeId === 'citadel_nanobots') {
@@ -657,15 +770,31 @@ export class GameSimulation {
         pr.active = true;
         pr.elapsed = 0;
         pr.isCrit = false;
+        this.activeProjectileCount++;
         return pr;
       }
     }
     return null;
   }
 
+  private hasRemainingWaveThreats(): boolean {
+    if (this.spawnQueue.length > 0) return true;
+    for (let i = 0; i < this.enemies.length; i++) {
+      const e = this.enemies[i];
+      if (e.alive && e.koTimer === 0) return true;
+    }
+    return false;
+  }
+
   private grantXp(amount: number): void {
     this.xp += amount;
-    if (this.xp >= this.xpToNext && !this.draft && !this.pendingOutcome) {
+    // Defer level-up if this kill was the final enemy of a wave (avoids back-to-back modals with Wave Clear)
+    if (
+      this.xp >= this.xpToNext &&
+      !this.draft &&
+      !this.pendingOutcome &&
+      (this.currentWave >= WAVES.length || this.hasRemainingWaveThreats())
+    ) {
       this.xp -= this.xpToNext;
       this.commanderLevel += 1;
       this.xpToNext = getXpRequiredForLevel(this.commanderLevel);
@@ -682,7 +811,10 @@ export class GameSimulation {
     this.credits += bounty;
     this.score += enemy.scoreValue;
     this.kills += 1;
-    if (killerTower) killerTower.kills += 1;
+    if (killerTower) {
+      killerTower.kills += 1;
+      this.mvpDirty = true;
+    }
 
     this.events.onCreditPopup?.(enemy.x, 1.8, enemy.z, bounty);
     const heavy = enemy.type === 'tank' || enemy.type === 'aegis';
@@ -696,7 +828,11 @@ export class GameSimulation {
   private removeEnemyAt(index: number): void {
     const enemy = this.enemies[index];
     this.enemyMap.delete(enemy.id);
-    this.enemies.splice(index, 1);
+    const last = this.enemies.length - 1;
+    if (index !== last) {
+      this.enemies[index] = this.enemies[last];
+    }
+    this.enemies.pop();
     this.events.onEnemyRemoved?.(enemy);
   }
 
@@ -724,18 +860,20 @@ export class GameSimulation {
     const gx = best.x;
     const gz = best.z;
 
+    const shieldMult = this.shieldDamageMultiplier();
     for (let i = 0; i < this.enemies.length; i++) {
       const e = this.enemies[i];
       if (!e.alive || e.koTimer > 0) continue;
       const dx = e.x - gx;
       const dz = e.z - gz;
       if (dx * dx + dz * dz <= rSq) {
-        const res = applyDamageToEnemy(
+        const res = applyDamageToEnemyInto(
           e,
           dmg,
           1.0,
           this.damageMultiplierFor(e),
-          this.shieldDamageMultiplier()
+          shieldMult,
+          this.scratchDamage
         );
         this.emitDamagePopup(e, res.totalDealt, 'pierce', false);
         if (res.killed) this.handleEnemyKilled(e);
@@ -748,8 +886,7 @@ export class GameSimulation {
     this.orbitalCooldown = interval;
   }
 
-  private fireTower(tower: PlacedTower, target: EnemyUnit): void {
-    const stats = getEffectiveTowerStats(tower, this.upgrades, this.overdriveTimer > 0);
+  private fireTower(tower: PlacedTower, target: EnemyUnit, stats: TowerLevelStats): void {
     const muzzle = this.scratchMuzzle;
     if (this.events.getMuzzlePos) {
       this.events.getMuzzlePos(tower, muzzle);
@@ -762,6 +899,7 @@ export class GameSimulation {
     const tx = target.x;
     const ty = 0.85;
     const tz = target.z;
+    const shieldMult = this.shieldDamageMultiplier();
 
     tower.recoil = tower.type === 'howitzer' ? 0.55 : tower.type === 'railgun' ? 0.45 : 0.16;
     tower.muzzleFlashTimer = tower.type === 'cryo' ? 0 : 0.065;
@@ -776,14 +914,15 @@ export class GameSimulation {
         const dz = e.z - tz;
         if (dx * dx + dz * dz <= rSq) {
           applySlowToEnemy(e, stats.slowFactor, stats.slowDuration);
-          const res = applyDamageToEnemy(
+          const res = applyDamageToEnemyInto(
             e,
             stats.damage,
             stats.armorPierce,
             this.damageMultiplierFor(e),
-            this.shieldDamageMultiplier()
+            shieldMult,
+            this.scratchDamage
           );
-          tower.totalDamage += res.totalDealt;
+          this.recordTowerDamage(tower, res.totalDealt);
           this.emitDamagePopup(e, res.totalDealt, 'cryo', res.mitigated);
           if (res.killed) this.handleEnemyKilled(e, tower);
         }
@@ -793,17 +932,19 @@ export class GameSimulation {
     }
 
     if (tower.type === 'railgun') {
-      const res = applyDamageToEnemy(
+      const res = applyDamageToEnemyInto(
         target,
         stats.damage,
         stats.armorPierce,
         this.damageMultiplierFor(target),
-        this.shieldDamageMultiplier()
+        shieldMult,
+        this.scratchDamage
       );
-      tower.totalDamage += res.totalDealt;
+      const killedMain = res.killed;
+      this.recordTowerDamage(tower, res.totalDealt);
       this.emitDamagePopup(target, res.totalDealt, 'pierce', res.mitigated);
-      this.events.onTowerFired?.(tower, target, muzzle.x, muzzle.y, muzzle.z, res.killed);
-      if (res.killed) {
+      this.events.onTowerFired?.(tower, target, muzzle.x, muzzle.y, muzzle.z, killedMain);
+      if (killedMain) {
         this.handleEnemyKilled(target, tower);
       }
 
@@ -819,14 +960,15 @@ export class GameSimulation {
           const dx = e.x - tx;
           const dz = e.z - tz;
           if (dx * dx + dz * dz <= rSq) {
-            const sres = applyDamageToEnemy(
+            const sres = applyDamageToEnemyInto(
               e,
               shockDmg,
               0.85,
               this.damageMultiplierFor(e),
-              this.shieldDamageMultiplier()
+              shieldMult,
+              this.scratchDamage
             );
-            tower.totalDamage += sres.totalDealt;
+            this.recordTowerDamage(tower, sres.totalDealt);
             this.emitDamagePopup(e, sres.totalDealt, 'pierce', false);
             if (sres.killed) this.handleEnemyKilled(e, tower);
           }
@@ -910,8 +1052,17 @@ export class GameSimulation {
     const orbitalLv = getUpgradeLevel(this.upgrades, 'orbital_protocol');
     if (orbitalLv > 0 && this.waveActive) {
       this.orbitalCooldown -= simDt;
-      if (this.orbitalCooldown <= 0 && this.enemies.some((e) => e.alive && e.koTimer === 0)) {
-        this.fireAutoOrbitalStrike();
+      if (this.orbitalCooldown <= 0) {
+        let hasLiveTarget = false;
+        for (let i = 0; i < this.enemies.length; i++) {
+          if (this.enemies[i].alive && this.enemies[i].koTimer === 0) {
+            hasLiveTarget = true;
+            break;
+          }
+        }
+        if (hasLiveTarget) {
+          this.fireAutoOrbitalStrike();
+        }
       }
     }
 
@@ -953,6 +1104,7 @@ export class GameSimulation {
         if (shouldTick) {
           const rSq = zone.radius * zone.radius;
           const tickDmg = zone.dps * 0.4;
+          const shieldMult = this.shieldDamageMultiplier();
           for (let j = 0; j < this.enemies.length; j++) {
             const e = this.enemies[j];
             if (!e.alive || e.koTimer > 0) continue;
@@ -961,12 +1113,13 @@ export class GameSimulation {
             if (dx * dx + dz * dz <= rSq) {
               e.burnTimer = Math.max(e.burnTimer, 0.75);
               e.burnDps = zone.dps;
-              const res = applyDamageToEnemy(
+              const res = applyDamageToEnemyInto(
                 e,
                 tickDmg,
                 0.65,
                 this.damageMultiplierFor(e),
-                this.shieldDamageMultiplier()
+                shieldMult,
+                this.scratchDamage
               );
               this.emitDamagePopup(e, res.totalDealt, 'burn', false);
               if (res.killed) this.handleEnemyKilled(e);
@@ -1047,8 +1200,9 @@ export class GameSimulation {
 
     // 4. Turret Targeting, Smooth Yaw Tracking, Firing & Recoil Recovery
     const overdriveActive = this.overdriveTimer > 0;
+    const stats = this.scratchStats;
     for (const tower of this.towers.values()) {
-      const stats = getEffectiveTowerStats(tower, this.upgrades, overdriveActive);
+      getEffectiveStatsInto(tower.type, tower.level, this.upgrades, overdriveActive, stats);
       tower.cooldown = Math.max(0, tower.cooldown - simDt);
       tower.recoil = dampScalar(tower.recoil, 0, 14, simDt);
       tower.muzzleFlashTimer = Math.max(0, tower.muzzleFlashTimer - simDt);
@@ -1067,85 +1221,91 @@ export class GameSimulation {
           tower.spinAngle += simDt * 18;
         }
         if (tower.cooldown <= 0 && !this.draft) {
-          this.fireTower(tower, target);
+          this.fireTower(tower, target, stats);
           tower.cooldown = 1 / stats.fireRate;
         }
       }
     }
 
     // 5. Pooled Projectiles & Ballistic Detonations
-    const incendiaryLv = getUpgradeLevel(this.upgrades, 'incendiary_cluster');
-    for (let i = 0; i < this.projectiles.length; i++) {
-      const pr = this.projectiles[i];
-      if (!pr.active) continue;
-      pr.elapsed += simDt;
-      const t = Math.min(1, pr.elapsed / pr.duration);
+    if (this.activeProjectileCount > 0) {
+      const incendiaryLv = getUpgradeLevel(this.upgrades, 'incendiary_cluster');
+      const projShieldMult = this.shieldDamageMultiplier();
+      for (let i = 0; i < this.projectiles.length; i++) {
+        const pr = this.projectiles[i];
+        if (!pr.active) continue;
+        pr.elapsed += simDt;
+        const t = Math.min(1, pr.elapsed / pr.duration);
 
-      if (pr.targetId && pr.kind === 'bullet') {
-        const target = this.enemyMap.get(pr.targetId);
-        if (target && target.alive) {
-          pr.endX = target.x;
-          pr.endY = 0.8;
-          pr.endZ = target.z;
-        }
-      }
-
-      pr.posX = pr.startX + (pr.endX - pr.startX) * t;
-      pr.posY = pr.startY + (pr.endY - pr.startY) * t + Math.sin(t * Math.PI) * pr.arcHeight;
-      pr.posZ = pr.startZ + (pr.endZ - pr.startZ) * t;
-
-      if (t >= 1) {
-        const killer = this.towers.get(pr.towerId);
-        if (pr.splashRadius > 0) {
-          this.events.onShellImpact?.(pr.endX, pr.endY, pr.endZ, pr.splashRadius);
-          if (incendiaryLv > 0) {
-            this.spawnBurnZone(
-              pr.endX,
-              pr.endZ,
-              Math.max(2.6, pr.splashRadius * 0.72),
-              22 + incendiaryLv * 10,
-              3.8
-            );
+        if (pr.targetId && pr.kind === 'bullet') {
+          const target = this.enemyMap.get(pr.targetId);
+          if (target && target.alive) {
+            pr.endX = target.x;
+            pr.endY = 0.8;
+            pr.endZ = target.z;
           }
-          const rSq = pr.splashRadius * pr.splashRadius;
-          for (let j = 0; j < this.enemies.length; j++) {
-            const e = this.enemies[j];
-            if (!e.alive || e.koTimer > 0) continue;
-            const dx = e.x - pr.endX;
-            const dz = e.z - pr.endZ;
-            const dSq = dx * dx + dz * dz;
-            if (dSq <= rSq) {
-              const falloff = 1 - (Math.sqrt(dSq) / pr.splashRadius) * 0.4;
-              const res = applyDamageToEnemy(
-                e,
-                pr.damage * falloff,
-                pr.armorPierce,
-                this.damageMultiplierFor(e),
-                this.shieldDamageMultiplier()
+        }
+
+        pr.posX = pr.startX + (pr.endX - pr.startX) * t;
+        pr.posY = pr.startY + (pr.endY - pr.startY) * t + Math.sin(t * Math.PI) * pr.arcHeight;
+        pr.posZ = pr.startZ + (pr.endZ - pr.startZ) * t;
+
+        if (t >= 1) {
+          const killer = this.towers.get(pr.towerId);
+          if (pr.splashRadius > 0) {
+            this.events.onShellImpact?.(pr.endX, pr.endY, pr.endZ, pr.splashRadius);
+            if (incendiaryLv > 0) {
+              this.spawnBurnZone(
+                pr.endX,
+                pr.endZ,
+                Math.max(2.6, pr.splashRadius * 0.72),
+                22 + incendiaryLv * 10,
+                3.8
               );
-              if (killer) killer.totalDamage += res.totalDealt;
-              this.emitDamagePopup(e, res.totalDealt, 'blast', res.mitigated);
-              if (res.killed) this.handleEnemyKilled(e, killer);
+            }
+            const rSq = pr.splashRadius * pr.splashRadius;
+            for (let j = 0; j < this.enemies.length; j++) {
+              const e = this.enemies[j];
+              if (!e.alive || e.koTimer > 0) continue;
+              const dx = e.x - pr.endX;
+              const dz = e.z - pr.endZ;
+              const dSq = dx * dx + dz * dz;
+              if (dSq <= rSq) {
+                const falloff = 1 - (Math.sqrt(dSq) / pr.splashRadius) * 0.4;
+                const res = applyDamageToEnemyInto(
+                  e,
+                  pr.damage * falloff,
+                  pr.armorPierce,
+                  this.damageMultiplierFor(e),
+                  projShieldMult,
+                  this.scratchDamage
+                );
+                this.recordTowerDamage(killer, res.totalDealt);
+                this.emitDamagePopup(e, res.totalDealt, 'blast', res.mitigated);
+                if (res.killed) this.handleEnemyKilled(e, killer);
+              }
+            }
+          } else if (pr.targetId) {
+            const target = this.enemyMap.get(pr.targetId);
+            if (target && target.alive && target.koTimer === 0) {
+              const res = applyDamageToEnemyInto(
+                target,
+                pr.damage,
+                pr.armorPierce,
+                this.damageMultiplierFor(target),
+                projShieldMult,
+                this.scratchDamage
+              );
+              this.recordTowerDamage(killer, res.totalDealt);
+              this.emitDamagePopup(target, res.totalDealt, pr.isCrit ? 'crit' : 'normal', res.mitigated);
+              this.events.onBulletImpact?.(pr.endX, pr.endY, pr.endZ);
+              if (res.killed) this.handleEnemyKilled(target, killer);
             }
           }
-        } else if (pr.targetId) {
-          const target = this.enemyMap.get(pr.targetId);
-          if (target && target.alive && target.koTimer === 0) {
-            const res = applyDamageToEnemy(
-              target,
-              pr.damage,
-              pr.armorPierce,
-              this.damageMultiplierFor(target),
-              this.shieldDamageMultiplier()
-            );
-            if (killer) killer.totalDamage += res.totalDealt;
-            this.emitDamagePopup(target, res.totalDealt, pr.isCrit ? 'crit' : 'normal', res.mitigated);
-            this.events.onBulletImpact?.(pr.endX, pr.endY, pr.endZ);
-            if (res.killed) this.handleEnemyKilled(target, killer);
-          }
+          pr.active = false;
+          pr.targetId = null;
+          this.activeProjectileCount--;
         }
-        pr.active = false;
-        pr.targetId = null;
       }
     }
 

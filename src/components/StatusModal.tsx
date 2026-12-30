@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { Award } from 'lucide-react';
 import { TOWER_BLUEPRINTS } from '../game/config';
 import { HudSnapshot, UpgradeId } from '../game/types';
@@ -17,15 +17,22 @@ function formatDuration(seconds: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-export function StatusModal({ hud, onRestart, onTitle }: StatusModalProps) {
+export const StatusModal = React.memo(function StatusModal({
+  hud,
+  onRestart,
+  onTitle,
+}: StatusModalProps) {
+  const ownedUpgrades = useMemo(
+    () =>
+      (Object.entries(hud.upgrades) as Array<[UpgradeId, number]>).filter(([, lv]) => lv > 0),
+    [hud.upgrades]
+  );
+
   if (hud.phase !== 'victory' && hud.phase !== 'defeat') {
     return null;
   }
 
   const isVictory = hud.phase === 'victory';
-  const ownedUpgrades = (Object.entries(hud.upgrades) as Array<[UpgradeId, number]>).filter(
-    ([, lv]) => lv > 0
-  );
 
   return (
     <div
@@ -156,4 +163,4 @@ export function StatusModal({ hud, onRestart, onTitle }: StatusModalProps) {
       </div>
     </div>
   );
-}
+});

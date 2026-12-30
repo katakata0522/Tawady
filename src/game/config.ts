@@ -27,7 +27,7 @@ export const TOWER_BLUEPRINTS: Record<TowerType, TowerBlueprint> = {
     name: 'バルカン砲塔',
     englishName: 'VULCAN CIWS',
     role: '高速連射・軽装甲',
-    hotkey: '1',
+    hotkey: 'Z',
     cost: 100,
     accentHex: '#e59f3c',
     levels: [
@@ -68,7 +68,7 @@ export const TOWER_BLUEPRINTS: Record<TowerType, TowerBlueprint> = {
     name: '榴弾砲塔',
     englishName: 'HOWITZER',
     role: '範囲爆撃・密集戦',
-    hotkey: '2',
+    hotkey: 'X',
     cost: 160,
     accentHex: '#d95d39',
     levels: [
@@ -109,7 +109,7 @@ export const TOWER_BLUEPRINTS: Record<TowerType, TowerBlueprint> = {
     name: 'レールガン砲塔',
     englishName: 'RAILGUN',
     role: '装甲貫通・対戦車',
-    hotkey: '3',
+    hotkey: 'C',
     cost: 200,
     accentHex: '#38bdf8',
     levels: [
@@ -150,7 +150,7 @@ export const TOWER_BLUEPRINTS: Record<TowerType, TowerBlueprint> = {
     name: 'クライオ妨害塔',
     englishName: 'CRYO EMITTER',
     role: '範囲減速・足止め',
-    hotkey: '4',
+    hotkey: 'V',
     cost: 130,
     accentHex: '#60a5fa',
     levels: [

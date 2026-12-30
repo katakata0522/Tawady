@@ -21,11 +21,11 @@ test('GameSimulation builds, upgrades, tracks damage/MVP, and sells turrets accu
   assert.equal(sim.towers.size, 0);
 });
 
-test('GameSimulation Wave 1 combat triggers XP level-up or post-wave 3-choice upgrade modal', () => {
-  let draftCount = 0;
+test('GameSimulation Wave 1 triggers exactly 1 clean Wave Clear draft and LV.2 pops in Wave 2', () => {
+  const draftSources: Array<'levelup' | 'wave'> = [];
   const sim = new GameSimulation(buildRoadPath(), {
-    onDraftOpened: () => {
-      draftCount += 1;
+    onDraftOpened: (draft) => {
+      draftSources.push(draft.source);
     },
   });
 
@@ -36,7 +36,6 @@ test('GameSimulation Wave 1 combat triggers XP level-up or post-wave 3-choice up
   for (let i = 0; i < 650; i++) {
     sim.step(0.05);
     if (sim.draft) {
-      // Pick the first offered upgrade and continue combat!
       const offer = sim.draft.choices[0];
       assert.equal(sim.draft.choices.length, 3);
       assert.equal(sim.pickUpgrade(offer.id), true);
@@ -47,10 +46,26 @@ test('GameSimulation Wave 1 combat triggers XP level-up or post-wave 3-choice up
     }
   }
 
-  assert.ok(draftCount >= 1, 'Expected at least 1 Vampire Survivors 3-choice draft');
+  // Wave 1 should finish with a single crisp Wave Clear draft (zero back-to-back double draft)
+  assert.deepEqual(draftSources, ['wave']);
+  assert.equal(sim.commanderLevel, 1);
   assert.equal(sim.kills, 6);
   assert.equal(sim.baseHp, sim.maxBaseHp);
   assert.ok(sim.getMvpTower() !== null);
+
+  // Wave 2 combat should cleanly reach LV.2 mid-wave!
+  assert.equal(sim.callNextWave(), true);
+  let sawLevel2MidWave = false;
+  for (let i = 0; i < 650; i++) {
+    sim.step(0.05);
+    if (sim.draft && sim.draft.source === 'levelup') {
+      sawLevel2MidWave = true;
+      sim.pickUpgrade(sim.draft.choices[0].id);
+      break;
+    }
+  }
+  assert.equal(sawLevel2MidWave, true, 'Expected LV.2 level-up draft during Wave 2');
+  assert.equal(sim.commanderLevel, 2);
 });
 
 test('GameSimulation executes cooldown tactical skills, reroll, skip, and auto orbital laser', () => {
@@ -133,3 +148,63 @@ test('GameSimulation undefended wave breaches citadel, triggers breach flash, an
   assert.equal(sawBreachFlash, true);
   assert.equal(sim.pendingOutcome, 'defeat');
 });
+
+test('GameSimulation preserves cached snapshot references when unchanged and tracks active projectiles accurately', () => {
+  const sim = new GameSimulation(buildRoadPath());
+
+  const up0 = sim.getUpgradesSnapshot();
+  const counts0 = sim.getTowerCounts();
+  const mvp0 = sim.getMvpTower();
+  assert.equal(sim.getUpgradesSnapshot(), up0);
+  assert.equal(sim.getTowerCounts(), counts0);
+  assert.equal(sim.getMvpTower(), mvp0);
+  assert.equal(sim.getActiveProjectileCount(), 0);
+
+  const tw = sim.buildTower('pad-01', 'vulcan', 0.5);
+  assert.ok(tw);
+  const counts1 = sim.getTowerCounts();
+  assert.notEqual(counts1, counts0);
+  assert.equal(counts1.vulcan, 1);
+  assert.equal(sim.getTowerCounts(), counts1);
+
+  sim.buildTower('pad-06', 'howitzer', 0.5);
+  sim.callNextWave();
+
+  let sawActiveProjectiles = false;
+  let pickedUpgrade = false;
+  for (let i = 0; i < 650; i++) {
+    sim.step(0.05);
+    const activeProj = sim.getActiveProjectileCount();
+    const countedProj = sim.projectiles.filter((p) => p.active).length;
+    assert.equal(activeProj, countedProj);
+    if (activeProj > 0) sawActiveProjectiles = true;
+
+    if (sim.draft && !pickedUpgrade) {
+      const offer = sim.draft.choices[0];
+      sim.pickUpgrade(offer.id);
+      const up1 = sim.getUpgradesSnapshot();
+      assert.notEqual(up1, up0);
+      assert.equal(up1[offer.id], offer.nextLevel);
+      assert.equal(sim.getUpgradesSnapshot(), up1);
+      pickedUpgrade = true;
+    } else if (sim.draft) {
+      sim.skipDraft();
+    }
+
+    if (!sim.waveActive && sim.currentWave === 1 && !sim.draft) break;
+  }
+
+  assert.equal(sawActiveProjectiles, true);
+  assert.equal(pickedUpgrade, true);
+  assert.equal(sim.enemies.length, 0);
+  assert.equal(sim.enemyMap.size, 0);
+  const mvp1 = sim.getMvpTower();
+  assert.ok(mvp1 && mvp1.totalDamage > 0);
+  assert.equal(sim.getMvpTower(), mvp1);
+
+  sim.reset();
+  assert.equal(sim.getActiveProjectileCount(), 0);
+  assert.equal(sim.getMvpTower(), null);
+  assert.equal(sim.getTowerCounts().vulcan, 0);
+});
+
